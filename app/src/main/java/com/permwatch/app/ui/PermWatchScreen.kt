@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,6 +88,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -109,6 +113,10 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -186,6 +194,7 @@ fun PermWatchScreen(
     val timelineListState = rememberLazyListState()
     val appListState = rememberLazyListState()
     val networkListState = rememberLazyListState()
+    val pagerState = rememberPagerState(initialPage = selectedTab, pageCount = { 3 })
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -198,6 +207,7 @@ fun PermWatchScreen(
     var selectedNetworkApp by remember { mutableStateOf<NetworkAppInfo?>(null) }
 
     fun refreshNetworkApps() {
+        if (networkLoading) return
         coroutineScope.launch {
             networkLoading = true
             val (apps, err) = NetworkPermissionManager.loadInternetApps(
@@ -241,10 +251,39 @@ fun PermWatchScreen(
         }
     }
 
-    LaunchedEffect(selectedTab, shizukuReady, shizukuGranted) {
-        if (selectedTab == 2 && (networkApps.isEmpty() || (shizukuReady && shizukuGranted))) {
+    LaunchedEffect(selectedTab) {
+        if (pagerState.currentPage != selectedTab) {
+            pagerState.scrollToPage(selectedTab)
+        }
+        if (selectedTab == 2 && networkApps.isEmpty()) {
             refreshNetworkApps()
         }
+    }
+
+    LaunchedEffect(shizukuReady, shizukuGranted) {
+        if (selectedTab == 2 && shizukuReady && shizukuGranted) {
+            refreshNetworkApps()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val windowInfo = LocalWindowInfo.current
+    var wasWindowFocused by remember { mutableStateOf(windowInfo.isWindowFocused) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && selectedTab == 2) {
+                refreshNetworkApps()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        val focused = windowInfo.isWindowFocused
+        if (focused && !wasWindowFocused && selectedTab == 2) {
+            refreshNetworkApps()
+        }
+        wasWindowFocused = focused
     }
 
     val filteredNetworkApps = remember(networkApps, networkQuery, networkOnlyBlocked, networkShowSystem) {
@@ -434,7 +473,7 @@ fun PermWatchScreen(
     val isCurrentListEmpty = when (selectedTab) {
         0 -> filteredEvents.isEmpty()
         1 -> visibleSummaries.isEmpty()
-        else -> filteredNetworkApps.isEmpty()
+        else -> !networkLoading && filteredNetworkApps.isEmpty()
     }
     LaunchedEffect(isCurrentListEmpty) {
         if (isCurrentListEmpty && collapseOffsetPx > 0f) {
@@ -659,190 +698,205 @@ fun PermWatchScreen(
                 )
             }
 
-            if (selectedTab == 0) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .draggable(
-                            orientation = Orientation.Vertical,
-                            state = headerDragState,
-                            onDragStopped = { velocity -> snapHeader(velocity) }
-                        )
-                ) {
-                    // Compact pill search bar
-                    SearchBarField(
-                        query = searchQuery,
-                        onQueryChange = { searchQuery = it }
-                    )
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 2,
+                userScrollEnabled = false,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) { page ->
+                when (page) {
+                    0 -> Column(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = headerDragState,
+                                    onDragStopped = { velocity -> snapHeader(velocity) }
+                                )
+                        ) {
+                            // Compact pill search bar
+                            SearchBarField(
+                                query = searchQuery,
+                                onQueryChange = { searchQuery = it }
+                            )
 
-                    // Category filter pills
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        CategoryPill(
-                            label = "全部",
-                            icon = null,
-                            selected = selectedCategory == null,
-                            onClick = { selectedCategory = null }
-                        )
-                        PermCategory.entries.forEach { cat ->
-                            val style = styleForCategory(cat.label)
-                            CategoryPill(
-                                label = cat.label,
-                                icon = style.icon,
-                                selected = selectedCategory == cat.label,
-                                onClick = {
-                                    selectedCategory = if (selectedCategory == cat.label) null else cat.label
+                            // Category filter pills
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CategoryPill(
+                                    label = "全部",
+                                    icon = null,
+                                    selected = selectedCategory == null,
+                                    onClick = { selectedCategory = null }
+                                )
+                                PermCategory.entries.forEach { cat ->
+                                    val style = styleForCategory(cat.label)
+                                    CategoryPill(
+                                        label = cat.label,
+                                        icon = style.icon,
+                                        selected = selectedCategory == cat.label,
+                                        onClick = {
+                                            selectedCategory = if (selectedCategory == cat.label) null else cat.label
+                                        }
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+                        }
+
+                        if (filteredEvents.isEmpty()) {
+                            EmptyStateCard(
+                                title = if (monitorStatus.isRunning) "实时监听中" else "尚未开始监控",
+                                subtitle = if (monitorStatus.isRunning) {
+                                    "当其他应用调用敏感权限时，这里和通知栏都会立刻显示"
+                                } else {
+                                    "点击上方「开始监控」，实时捕获后台与前台敏感权限调用"
                                 }
                             )
-                        }
-                    }
-
-                    Spacer(Modifier.height(4.dp))
-                }
-
-                if (filteredEvents.isEmpty()) {
-                    EmptyStateCard(
-                        title = if (monitorStatus.isRunning) "实时监听中" else "尚未开始监控",
-                        subtitle = if (monitorStatus.isRunning) {
-                            "当其他应用调用敏感权限时，这里和通知栏都会立刻显示"
                         } else {
-                            "点击上方「开始监控」，实时捕获后台与前台敏感权限调用"
-                        }
-                    )
-                } else {
-                    LazyColumn(
-                        state = timelineListState,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(filteredEvents, key = { it.id }) { item ->
-                            TimelineEventCard(item)
+                            LazyColumn(
+                                state = timelineListState,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(filteredEvents, key = { it.id }) { item ->
+                                    TimelineEventCard(item)
+                                }
+                            }
                         }
                     }
-                }
-            } else if (selectedTab == 1) {
-                if (visibleSummaries.isEmpty()) {
-                    EmptyStateCard(
-                        title = "暂无应用记录",
-                        subtitle = "开始监控后，这里会按应用汇总敏感权限调用频次"
-                    )
-                } else {
-                    LazyColumn(
-                        state = appListState,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(visibleSummaries, key = { it.packageName }) { summary ->
-                            AppSummaryCard(
-                                summary = summary,
-                                onClick = {
-                                    detailPackage = summary
+
+                    1 -> Column(modifier = Modifier.fillMaxSize()) {
+                        if (visibleSummaries.isEmpty()) {
+                            EmptyStateCard(
+                                title = "暂无应用记录",
+                                subtitle = "开始监控后，这里会按应用汇总敏感权限调用频次"
+                            )
+                        } else {
+                            LazyColumn(
+                                state = appListState,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(visibleSummaries, key = { it.packageName }) { summary ->
+                                    AppSummaryCard(
+                                        summary = summary,
+                                        onClick = {
+                                            detailPackage = summary
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> Column(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = headerDragState,
+                                    onDragStopped = { velocity -> snapHeader(velocity) }
+                                )
+                        ) {
+                            SearchBarField(
+                                query = networkQuery,
+                                onQueryChange = { networkQuery = it },
+                                placeholder = "搜索拥有联网权限的应用名或包名…"
+                            )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CategoryPill(
+                                    label = "全部 (${networkApps.count { networkShowSystem || !it.isSystemApp || it.isNetworkBlocked }})",
+                                    icon = null,
+                                    selected = !networkOnlyBlocked,
+                                    onClick = { networkOnlyBlocked = false }
+                                )
+                                CategoryPill(
+                                    label = "已禁网 ($blockedNetworkCount)",
+                                    icon = null,
+                                    selected = networkOnlyBlocked,
+                                    onClick = { networkOnlyBlocked = !networkOnlyBlocked }
+                                )
+                                CategoryPill(
+                                    label = if (networkShowSystem) "含系统应用" else "仅用户应用",
+                                    icon = null,
+                                    selected = networkShowSystem,
+                                    onClick = { networkShowSystem = !networkShowSystem }
+                                )
+                                CategoryPill(
+                                    label = "刷新",
+                                    icon = Icons.Rounded.Refresh,
+                                    selected = false,
+                                    onClick = { refreshNetworkApps() }
+                                )
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+                        }
+
+                        if (networkLoading && networkApps.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CircularProgressIndicator(
+                                        color = Color(0xFF1E3A8A),
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Text("正在扫描已安装联网应用…", fontSize = 13.sp, color = TextSecondary)
+                                }
+                            }
+                        } else if (filteredNetworkApps.isEmpty()) {
+                            EmptyStateCard(
+                                title = if (networkOnlyBlocked) "暂无已禁网应用" else "未找到匹配应用",
+                                subtitle = if (networkOnlyBlocked) {
+                                    "点击应用右侧开关或应用卡片即可关闭其联网权限"
+                                } else {
+                                    "尝试修改搜索关键词或开启「含系统应用」"
                                 }
                             )
-                        }
-                    }
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .draggable(
-                            orientation = Orientation.Vertical,
-                            state = headerDragState,
-                            onDragStopped = { velocity -> snapHeader(velocity) }
-                        )
-                ) {
-                    SearchBarField(
-                        query = networkQuery,
-                        onQueryChange = { networkQuery = it },
-                        placeholder = "搜索拥有联网权限的应用名或包名…"
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CategoryPill(
-                            label = "全部 (${networkApps.count { networkShowSystem || !it.isSystemApp || it.isNetworkBlocked }})",
-                            icon = null,
-                            selected = !networkOnlyBlocked,
-                            onClick = { networkOnlyBlocked = false }
-                        )
-                        CategoryPill(
-                            label = "已禁网 ($blockedNetworkCount)",
-                            icon = null,
-                            selected = networkOnlyBlocked,
-                            onClick = { networkOnlyBlocked = !networkOnlyBlocked }
-                        )
-                        CategoryPill(
-                            label = if (networkShowSystem) "含系统应用" else "仅用户应用",
-                            icon = null,
-                            selected = networkShowSystem,
-                            onClick = { networkShowSystem = !networkShowSystem }
-                        )
-                        CategoryPill(
-                            label = "刷新",
-                            icon = Icons.Rounded.Refresh,
-                            selected = false,
-                            onClick = { refreshNetworkApps() }
-                        )
-                    }
-
-                    Spacer(Modifier.height(4.dp))
-                }
-
-                if (networkLoading && networkApps.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(
-                                color = Color(0xFF1E3A8A),
-                                strokeWidth = 3.dp,
-                                modifier = Modifier.size(32.dp)
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Text("正在扫描已安装联网应用…", fontSize = 13.sp, color = TextSecondary)
-                        }
-                    }
-                } else if (filteredNetworkApps.isEmpty()) {
-                    EmptyStateCard(
-                        title = if (networkOnlyBlocked) "暂无已禁网应用" else "未找到匹配应用",
-                        subtitle = if (networkOnlyBlocked) {
-                            "点击应用右侧开关或应用卡片即可关闭其联网权限"
                         } else {
-                            "尝试修改搜索关键词或开启「含系统应用」"
-                        }
-                    )
-                } else {
-                    LazyColumn(
-                        state = networkListState,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(filteredNetworkApps, key = { it.packageName }) { app ->
-                            NetworkAppCard(
-                                app = app,
-                                isBusy = app.packageName in togglingPackages,
-                                shizukuEnabled = shizukuReady && shizukuGranted,
-                                onToggleNetwork = { enable -> toggleAppNetwork(app, enable) },
-                                onClick = { selectedNetworkApp = app }
-                            )
+                            LazyColumn(
+                                state = networkListState,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(filteredNetworkApps, key = { it.packageName }) { app ->
+                                    NetworkAppCard(
+                                        app = app,
+                                        isBusy = app.packageName in togglingPackages,
+                                        shizukuEnabled = shizukuReady && shizukuGranted,
+                                        onToggleNetwork = { enable -> toggleAppNetwork(app, enable) },
+                                        onClick = { selectedNetworkApp = app }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1283,14 +1337,19 @@ private fun SegmentedItem(
     modifier: Modifier = Modifier
 ) {
     val bg by animateColorAsState(
-        targetValue = if (selected) Color.White else Color.Transparent,
+        targetValue = if (selected) Color.White else Color.White.copy(alpha = 0f),
+        animationSpec = tween(120),
         label = "segBg"
     )
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
             .padding(vertical = 9.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
