@@ -2,20 +2,28 @@ package com.permwatch.app.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +40,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,10 +56,13 @@ import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sensors
@@ -62,6 +74,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,32 +85,50 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import com.permwatch.app.data.AppPermSummary
 import com.permwatch.app.data.PermEventEntity
 import com.permwatch.app.model.PermCategory
 import com.permwatch.app.service.MonitorStatus
+import com.permwatch.app.shizuku.NetworkAppInfo
+import com.permwatch.app.shizuku.NetworkPermissionManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val SurfaceBg = Color(0xFFF4F6FA)
 private val CardBorder = Color(0xFFE6EAF2)
@@ -110,6 +141,12 @@ private data class CategoryStyle(
     val bg: Color,
     val fg: Color
 )
+
+private enum class MetricDetailType(val title: String) {
+    TOTAL_CALLS("总调用记录"),
+    BACKGROUND_CALLS("后台触发记录"),
+    INVOLVED_APPS("涉及应用")
+}
 
 private fun styleForCategory(category: String): CategoryStyle = when (category) {
     PermCategory.CAMERA.label -> CategoryStyle(Icons.Rounded.CameraAlt, Color(0xFFF3E8FF), Color(0xFF7E22CE))
@@ -144,6 +181,194 @@ fun PermWatchScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showClearDialog by remember { mutableStateOf(false) }
     var detailPackage by remember { mutableStateOf<AppPermSummary?>(null) }
+    var activeMetricDetail by remember { mutableStateOf<MetricDetailType?>(null) }
+
+    val timelineListState = rememberLazyListState()
+    val appListState = rememberLazyListState()
+    val networkListState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    var networkApps by remember { mutableStateOf<List<NetworkAppInfo>>(emptyList()) }
+    var networkLoading by remember { mutableStateOf(false) }
+    var networkQuery by remember { mutableStateOf("") }
+    var networkOnlyBlocked by remember { mutableStateOf(false) }
+    var networkShowSystem by remember { mutableStateOf(false) }
+    var togglingPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedNetworkApp by remember { mutableStateOf<NetworkAppInfo?>(null) }
+
+    fun refreshNetworkApps() {
+        coroutineScope.launch {
+            networkLoading = true
+            val (apps, err) = NetworkPermissionManager.loadInternetApps(
+                context = context,
+                shizukuAvailable = shizukuReady && shizukuGranted
+            )
+            networkApps = apps
+            networkLoading = false
+            if (err != null && shizukuReady && shizukuGranted) {
+                Toast.makeText(context, "读取联网状态失败: $err", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun toggleAppNetwork(app: NetworkAppInfo, enableNetwork: Boolean) {
+        if (!shizukuReady || !shizukuGranted) {
+            Toast.makeText(context, "需要 Shizuku 授权才能直接开关联网权限，可点击「跳转设置页面」手动调整", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (app.packageName in togglingPackages) return
+        togglingPackages = togglingPackages + app.packageName
+        coroutineScope.launch {
+            val result = NetworkPermissionManager.setAppNetworking(app.packageName, enableNetwork)
+            togglingPackages = togglingPackages - app.packageName
+            result.onSuccess {
+                networkApps = networkApps.map {
+                    if (it.packageName == app.packageName) {
+                        it.copy(isNetworkBlocked = !enableNetwork)
+                    } else {
+                        it
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    if (enableNetwork) "已恢复「${app.appName}」联网权限" else "已关闭「${app.appName}」联网权限",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { e ->
+                Toast.makeText(context, "操作失败: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    LaunchedEffect(selectedTab, shizukuReady, shizukuGranted) {
+        if (selectedTab == 2 && (networkApps.isEmpty() || (shizukuReady && shizukuGranted))) {
+            refreshNetworkApps()
+        }
+    }
+
+    val filteredNetworkApps = remember(networkApps, networkQuery, networkOnlyBlocked, networkShowSystem) {
+        val q = networkQuery.trim()
+        networkApps.filter { app ->
+            val sysOk = networkShowSystem || !app.isSystemApp || app.isNetworkBlocked
+            val blockedOk = !networkOnlyBlocked || app.isNetworkBlocked
+            val queryOk = q.isEmpty() ||
+                app.appName.contains(q, ignoreCase = true) ||
+                app.packageName.contains(q, ignoreCase = true)
+            sysOk && blockedOk && queryOk
+        }
+    }
+    val blockedNetworkCount = remember(networkApps) { networkApps.count { it.isNetworkBlocked } }
+
+    var topBarFullHeightPx by remember { mutableIntStateOf(0) }
+    var heroBodyFullHeightPx by remember { mutableIntStateOf(0) }
+    var collapseOffsetPx by remember { mutableFloatStateOf(0f) }
+    var snapJob by remember { mutableStateOf<Job?>(null) }
+
+    fun currentMaxCollapsePx(): Float = (topBarFullHeightPx + heroBodyFullHeightPx).toFloat()
+
+    val maxCollapsePx = currentMaxCollapsePx()
+    val collapseProgress = if (maxCollapsePx > 1f) {
+        (collapseOffsetPx / maxCollapsePx).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    fun consumeCollapseDelta(deltaY: Float): Float {
+        val maxPx = currentMaxCollapsePx()
+        if (maxPx <= 1f) return 0f
+        snapJob?.cancel()
+        val old = collapseOffsetPx.coerceIn(0f, maxPx)
+        val next = (old - deltaY).coerceIn(0f, maxPx)
+        collapseOffsetPx = next
+        return old - next
+    }
+
+    fun animateCollapseTo(target: Float) {
+        val maxPx = currentMaxCollapsePx()
+        if (maxPx <= 1f) return
+        val clamped = target.coerceIn(0f, maxPx)
+        snapJob?.cancel()
+        val start = collapseOffsetPx.coerceIn(0f, maxPx)
+        if (abs(start - clamped) < 0.5f) {
+            collapseOffsetPx = clamped
+            return
+        }
+        snapJob = coroutineScope.launch {
+            animate(
+                initialValue = start,
+                targetValue = clamped,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ) { value, _ ->
+                collapseOffsetPx = value
+            }
+        }
+    }
+
+    fun snapHeader(velocityY: Float = 0f) {
+        val maxPx = currentMaxCollapsePx()
+        if (maxPx <= 1f) return
+        val target = when {
+            velocityY < -400f -> maxPx
+            velocityY > 400f -> 0f
+            collapseOffsetPx > maxPx * 0.35f -> maxPx
+            else -> 0f
+        }
+        animateCollapseTo(target)
+    }
+
+    val headerDragState = rememberDraggableState { delta ->
+        consumeCollapseDelta(delta)
+    }
+
+    val nestedScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val maxPx = currentMaxCollapsePx()
+                if (available.y < 0f && maxPx > 1f && collapseOffsetPx < maxPx) {
+                    val consumedY = consumeCollapseDelta(available.y)
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val maxPx = currentMaxCollapsePx()
+                if (available.y > 0f && maxPx > 1f && collapseOffsetPx > 0f) {
+                    val consumedY = consumeCollapseDelta(available.y)
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val maxPx = currentMaxCollapsePx()
+                if (maxPx > 1f && collapseOffsetPx > 0f && collapseOffsetPx < maxPx) {
+                    snapHeader(available.y)
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val maxPx = currentMaxCollapsePx()
+                if (maxPx > 1f) {
+                    if (collapseOffsetPx > 0f && collapseOffsetPx < maxPx) {
+                        snapHeader(available.y)
+                    } else if (available.y > 300f && collapseOffsetPx > 0f) {
+                        animateCollapseTo(0f)
+                    }
+                }
+                return Velocity.Zero
+            }
+        }
+    }
 
     val visibleEvents = remember(events, monitorStatus.hideRejected) {
         if (monitorStatus.hideRejected) events.filter { !it.isRejected } else events
@@ -177,6 +402,19 @@ fun PermWatchScreen(
             .sortedByDescending { it.latestTime }
     }
 
+    val currentMetricDetail = activeMetricDetail
+    if (currentMetricDetail != null) {
+        BackHandler { activeMetricDetail = null }
+        MetricDetailScreen(
+            type = currentMetricDetail,
+            events = visibleEvents,
+            summaries = visibleSummaries,
+            onBack = { activeMetricDetail = null },
+            onSelectApp = { detailPackage = it }
+        )
+        return
+    }
+
     val bgCount = remember(visibleEvents) {
         visibleEvents.count { it.procState.startsWith("后台") }
     }
@@ -191,6 +429,81 @@ fun PermWatchScreen(
                 ev.opLabel.contains(q, ignoreCase = true)
             catOk && queryOk
         }
+    }
+
+    val isCurrentListEmpty = when (selectedTab) {
+        0 -> filteredEvents.isEmpty()
+        1 -> visibleSummaries.isEmpty()
+        else -> filteredNetworkApps.isEmpty()
+    }
+    LaunchedEffect(isCurrentListEmpty) {
+        if (isCurrentListEmpty && collapseOffsetPx > 0f) {
+            animateCollapseTo(0f)
+        }
+    }
+
+    val actionNetworkApp = selectedNetworkApp
+    if (actionNetworkApp != null) {
+        val latestApp = networkApps.find { it.packageName == actionNetworkApp.packageName } ?: actionNetworkApp
+        AlertDialog(
+            onDismissRequest = { selectedNetworkApp = null },
+            title = {
+                Text(
+                    text = latestApp.appName,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = latestApp.packageName,
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                    Text(
+                        text = if (latestApp.isNetworkBlocked) {
+                            "当前状态：已禁止联网（Wi-Fi 与移动数据均已拦截）"
+                        } else {
+                            "当前状态：允许联网"
+                        },
+                        fontSize = 13.sp,
+                        color = if (latestApp.isNetworkBlocked) Color(0xFFDC2626) else Color(0xFF047857),
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        selectedNetworkApp = null
+                        toggleAppNetwork(latestApp, enableNetwork = latestApp.isNetworkBlocked)
+                    }
+                ) {
+                    Text(
+                        text = if (latestApp.isNetworkBlocked) "恢复联网权限" else "关闭联网权限",
+                        color = if (latestApp.isNetworkBlocked) Color(0xFF047857) else Color(0xFFDC2626),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            selectedNetworkApp = null
+                            openAppPermissionSettings(context, latestApp.packageName)
+                        }
+                    ) {
+                        Text("跳转权限设置", color = Color(0xFF1E3A8A), fontWeight = FontWeight.Medium)
+                    }
+                    TextButton(onClick = { selectedNetworkApp = null }) {
+                        Text("取消", color = TextSecondary)
+                    }
+                }
+            }
+        )
     }
 
     if (showClearDialog) {
@@ -216,6 +529,8 @@ fun PermWatchScreen(
         )
     }
 
+    val collapsedTopGap = lerp(0.dp, 8.dp, collapseProgress)
+
     Scaffold(
         containerColor = SurfaceBg
     ) { innerPadding ->
@@ -224,132 +539,171 @@ fun PermWatchScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .padding(bottom = innerPadding.calculateBottomPadding())
+                .nestedScroll(nestedScrollConnection)
         ) {
-            // Minimal modern header
-            Row(
+            // Draggable top chrome: users can swipe up/down directly on the header, card, or tabs
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .draggable(
+                        orientation = Orientation.Vertical,
+                        state = headerDragState,
+                        onDragStopped = { velocity -> snapHeader(velocity) }
+                    )
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF1E3A8A)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "PermWatch",
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "敏感权限实时守护",
-                            fontSize = 11.sp,
-                            color = TextSecondary
-                        )
-                    }
-                }
-
-                if (events.isNotEmpty()) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.White,
-                        border = BorderStroke(1.dp, CardBorder),
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        IconButton(onClick = { showClearDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "清空记录",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Hero status dashboard
-            HeroMonitorCard(
-                monitorStatus = monitorStatus,
-                shizukuReady = shizukuReady,
-                shizukuGranted = shizukuGranted,
-                totalCount = visibleEvents.size,
-                bgCount = bgCount,
-                appCount = visibleSummaries.size,
-                onToggleMonitor = onToggleMonitor,
-                onToggleIgnoreSystem = onToggleIgnoreSystem,
-                onToggleHideRejected = onToggleHideRejected
-            )
-
-            // Actionable warning banner if permissions are missing
-            if (!shizukuReady || !shizukuGranted || !notifGranted) {
-                SetupBanner(
-                    shizukuReady = shizukuReady,
-                    shizukuGranted = shizukuGranted,
-                    notifGranted = notifGranted,
-                    onRequestShizuku = onRequestShizuku,
-                    onRequestNotification = onRequestNotification
-                )
-            }
-
-            // Pill segmented switcher
-            SegmentedTabBar(
-                selectedTab = selectedTab,
-                timelineCount = filteredEvents.size,
-                appCount = visibleSummaries.size,
-                onSelect = { selectedTab = it }
-            )
-
-            if (selectedTab == 0) {
-                // Compact pill search bar
-                SearchBarField(
-                    query = searchQuery,
-                    onQueryChange = { searchQuery = it }
-                )
-
-                // Category filter pills
+                // Minimal modern header (collapses smoothly 1:1 with finger)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CategoryPill(
-                        label = "全部",
-                        icon = null,
-                        selected = selectedCategory == null,
-                        onClick = { selectedCategory = null }
-                    )
-                    PermCategory.entries.forEach { cat ->
-                        val style = styleForCategory(cat.label)
-                        CategoryPill(
-                            label = cat.label,
-                            icon = style.icon,
-                            selected = selectedCategory == cat.label,
-                            onClick = {
-                                selectedCategory = if (selectedCategory == cat.label) null else cat.label
-                            }
+                        .collapsibleHeight(
+                            progress = { collapseProgress },
+                            onFullHeight = { if (topBarFullHeightPx != it) topBarFullHeightPx = it }
                         )
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF1E3A8A)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "PermWatch",
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "敏感权限实时守护",
+                                fontSize = 11.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    if (events.isNotEmpty()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White,
+                            border = BorderStroke(1.dp, CardBorder),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            IconButton(onClick = { showClearDialog = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "清空记录",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(4.dp))
+                if (collapsedTopGap > 0.dp) {
+                    Spacer(Modifier.height(collapsedTopGap))
+                }
+
+                // Hero status dashboard (collapses smoothly to compact summary bar)
+                HeroMonitorCard(
+                    monitorStatus = monitorStatus,
+                    shizukuReady = shizukuReady,
+                    shizukuGranted = shizukuGranted,
+                    totalCount = visibleEvents.size,
+                    bgCount = bgCount,
+                    appCount = visibleSummaries.size,
+                    collapseProgress = collapseProgress,
+                    onBodyFullHeight = { if (heroBodyFullHeightPx != it) heroBodyFullHeightPx = it },
+                    onToggleCollapse = {
+                        val target = if (collapseProgress > 0.5f) 0f else maxCollapsePx
+                        animateCollapseTo(target)
+                    },
+                    onMetricClick = { activeMetricDetail = it },
+                    onToggleMonitor = onToggleMonitor,
+                    onToggleIgnoreSystem = onToggleIgnoreSystem,
+                    onToggleHideRejected = onToggleHideRejected
+                )
+
+                // Actionable warning banner if permissions are missing
+                if (!shizukuReady || !shizukuGranted || !notifGranted) {
+                    SetupBanner(
+                        shizukuReady = shizukuReady,
+                        shizukuGranted = shizukuGranted,
+                        notifGranted = notifGranted,
+                        onRequestShizuku = onRequestShizuku,
+                        onRequestNotification = onRequestNotification
+                    )
+                }
+
+                // Pill segmented switcher
+                SegmentedTabBar(
+                    selectedTab = selectedTab,
+                    timelineCount = filteredEvents.size,
+                    appCount = visibleSummaries.size,
+                    blockedNetCount = blockedNetworkCount,
+                    collapseProgress = collapseProgress,
+                    onSelect = { selectedTab = it }
+                )
+            }
+
+            if (selectedTab == 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = headerDragState,
+                            onDragStopped = { velocity -> snapHeader(velocity) }
+                        )
+                ) {
+                    // Compact pill search bar
+                    SearchBarField(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it }
+                    )
+
+                    // Category filter pills
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CategoryPill(
+                            label = "全部",
+                            icon = null,
+                            selected = selectedCategory == null,
+                            onClick = { selectedCategory = null }
+                        )
+                        PermCategory.entries.forEach { cat ->
+                            val style = styleForCategory(cat.label)
+                            CategoryPill(
+                                label = cat.label,
+                                icon = style.icon,
+                                selected = selectedCategory == cat.label,
+                                onClick = {
+                                    selectedCategory = if (selectedCategory == cat.label) null else cat.label
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+                }
 
                 if (filteredEvents.isEmpty()) {
                     EmptyStateCard(
@@ -362,6 +716,8 @@ fun PermWatchScreen(
                     )
                 } else {
                     LazyColumn(
+                        state = timelineListState,
+                        modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -370,7 +726,7 @@ fun PermWatchScreen(
                         }
                     }
                 }
-            } else {
+            } else if (selectedTab == 1) {
                 if (visibleSummaries.isEmpty()) {
                     EmptyStateCard(
                         title = "暂无应用记录",
@@ -378,6 +734,8 @@ fun PermWatchScreen(
                     )
                 } else {
                     LazyColumn(
+                        state = appListState,
+                        modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -391,10 +749,124 @@ fun PermWatchScreen(
                         }
                     }
                 }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = headerDragState,
+                            onDragStopped = { velocity -> snapHeader(velocity) }
+                        )
+                ) {
+                    SearchBarField(
+                        query = networkQuery,
+                        onQueryChange = { networkQuery = it },
+                        placeholder = "搜索拥有联网权限的应用名或包名…"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CategoryPill(
+                            label = "全部 (${networkApps.count { networkShowSystem || !it.isSystemApp || it.isNetworkBlocked }})",
+                            icon = null,
+                            selected = !networkOnlyBlocked,
+                            onClick = { networkOnlyBlocked = false }
+                        )
+                        CategoryPill(
+                            label = "已禁网 ($blockedNetworkCount)",
+                            icon = null,
+                            selected = networkOnlyBlocked,
+                            onClick = { networkOnlyBlocked = !networkOnlyBlocked }
+                        )
+                        CategoryPill(
+                            label = if (networkShowSystem) "含系统应用" else "仅用户应用",
+                            icon = null,
+                            selected = networkShowSystem,
+                            onClick = { networkShowSystem = !networkShowSystem }
+                        )
+                        CategoryPill(
+                            label = "刷新",
+                            icon = Icons.Rounded.Refresh,
+                            selected = false,
+                            onClick = { refreshNetworkApps() }
+                        )
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                if (networkLoading && networkApps.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF1E3A8A),
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text("正在扫描已安装联网应用…", fontSize = 13.sp, color = TextSecondary)
+                        }
+                    }
+                } else if (filteredNetworkApps.isEmpty()) {
+                    EmptyStateCard(
+                        title = if (networkOnlyBlocked) "暂无已禁网应用" else "未找到匹配应用",
+                        subtitle = if (networkOnlyBlocked) {
+                            "点击应用右侧开关或应用卡片即可关闭其联网权限"
+                        } else {
+                            "尝试修改搜索关键词或开启「含系统应用」"
+                        }
+                    )
+                } else {
+                    LazyColumn(
+                        state = networkListState,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(filteredNetworkApps, key = { it.packageName }) { app ->
+                            NetworkAppCard(
+                                app = app,
+                                isBusy = app.packageName in togglingPackages,
+                                shizukuEnabled = shizukuReady && shizukuGranted,
+                                onToggleNetwork = { enable -> toggleAppNetwork(app, enable) },
+                                onClick = { selectedNetworkApp = app }
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
+
+private fun Modifier.collapsibleHeight(
+    progress: () -> Float,
+    onFullHeight: (Int) -> Unit
+): Modifier = this
+    .clipToBounds()
+    .layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        onFullHeight(placeable.height)
+        val p = progress().coerceIn(0f, 1f)
+        val visibleHeight = (placeable.height * (1f - p)).roundToInt()
+        layout(placeable.width, visibleHeight) {
+            placeable.placeRelativeWithLayer(0, 0) {
+                alpha = (1f - p * 1.35f).coerceIn(0f, 1f)
+            }
+        }
+    }
 
 @Composable
 private fun HeroMonitorCard(
@@ -404,11 +876,16 @@ private fun HeroMonitorCard(
     totalCount: Int,
     bgCount: Int,
     appCount: Int,
+    collapseProgress: Float,
+    onBodyFullHeight: (Int) -> Unit,
+    onToggleCollapse: () -> Unit,
+    onMetricClick: (MetricDetailType) -> Unit,
     onToggleMonitor: () -> Unit,
     onToggleIgnoreSystem: (Boolean) -> Unit,
     onToggleHideRejected: (Boolean) -> Unit
 ) {
     val isActive = monitorStatus.isRunning
+    val isMostlyCollapsed = collapseProgress > 0.5f
     val gradient = if (isActive) {
         Brush.linearGradient(listOf(Color(0xFF065F46), Color(0xFF0D9488)))
     } else {
@@ -430,13 +907,18 @@ private fun HeroMonitorCard(
         0.5f
     }
 
+    val cornerRadius = lerp(22.dp, 16.dp, collapseProgress)
+    val verticalPadding = lerp(18.dp, 10.dp, collapseProgress)
+    val horizontalPadding = lerp(18.dp, 14.dp, collapseProgress)
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(cornerRadius))
             .background(gradient)
-            .padding(18.dp)
+            .clickable(onClick = onToggleCollapse)
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding)
     ) {
         Column {
             Row(
@@ -448,7 +930,7 @@ private fun HeroMonitorCard(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
-                                .size(9.dp)
+                                .size(lerp(9.dp, 8.dp, collapseProgress))
                                 .alpha(pulseAlpha)
                                 .clip(CircleShape)
                                 .background(if (isActive) Color(0xFF6EE7B7) else Color(0xFF94A3B8))
@@ -461,32 +943,82 @@ private fun HeroMonitorCard(
                                 else -> "监控已暂停"
                             },
                             color = Color.White,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = (17f - 3f * collapseProgress).sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = if (isMostlyCollapsed) "展开详情" else "收起详情",
+                            tint = Color.White.copy(alpha = 0.75f),
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = 180f * collapseProgress }
                         )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = monitorStatus.lastError ?: when {
-                            !shizukuReady -> "请先打开 Shizuku 并启动服务"
-                            !shizukuGranted -> "需要授予 Shizuku 权限"
-                            isActive -> "新触发的敏感权限将实时推送通知"
-                            else -> "Shizuku 已就绪，点击右侧启动"
-                        },
-                        color = Color.White.copy(alpha = 0.8f),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Spacer(Modifier.height(lerp(4.dp, 2.dp, collapseProgress)))
+                    if (isMostlyCollapsed) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "总调用 $totalCount",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onMetricClick(MetricDetailType.TOTAL_CALLS) }
+                                    .padding(vertical = 1.dp)
+                            )
+                            Text(
+                                text = "后台 $bgCount",
+                                color = if (bgCount > 0) Color(0xFFFDE68A) else Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                fontWeight = if (bgCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onMetricClick(MetricDetailType.BACKGROUND_CALLS) }
+                                    .padding(vertical = 1.dp)
+                            )
+                            Text(
+                                text = "应用 $appCount",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onMetricClick(MetricDetailType.INVOLVED_APPS) }
+                                    .padding(vertical = 1.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = monitorStatus.lastError ?: when {
+                                !shizukuReady -> "请先打开 Shizuku 并启动服务"
+                                !shizukuGranted -> "需要授予 Shizuku 权限"
+                                isActive -> "新触发的敏感权限将实时推送通知"
+                                else -> "Shizuku 已就绪，点击右侧启动"
+                            },
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
 
                 Button(
                     onClick = onToggleMonitor,
                     enabled = shizukuReady && shizukuGranted,
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(lerp(14.dp, 11.dp, collapseProgress)),
+                    contentPadding = PaddingValues(
+                        horizontal = lerp(14.dp, 10.dp, collapseProgress),
+                        vertical = lerp(10.dp, 6.dp, collapseProgress)
+                    ),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isActive) Color.White.copy(alpha = 0.2f) else Color.White,
                         contentColor = if (isActive) Color.White else Color(0xFF0F172A),
@@ -497,85 +1029,108 @@ private fun HeroMonitorCard(
                     Icon(
                         imageVector = if (isActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(lerp(18.dp, 15.dp, collapseProgress))
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = if (isActive) "停止" else "开始",
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
+                        fontSize = (13f - 1f * collapseProgress).sp
                     )
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-
-            // 3 compact metric pills
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                MetricTile("总调用", totalCount.toString(), Modifier.weight(1f))
-                MetricTile("后台触发", bgCount.toString(), Modifier.weight(1f), highlight = bgCount > 0)
-                MetricTile("涉及应用", appCount.toString(), Modifier.weight(1f))
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.1f))
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "过滤系统核心应用",
-                    color = Color.White.copy(alpha = 0.9f),
-                    fontSize = 12.sp
+            Column(
+                modifier = Modifier.collapsibleHeight(
+                    progress = { collapseProgress },
+                    onFullHeight = onBodyFullHeight
                 )
-                Switch(
-                    checked = monitorStatus.ignoreSystemApps,
-                    onCheckedChange = onToggleIgnoreSystem,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = Color(0xFF10B981),
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
-                        uncheckedBorderColor = Color.Transparent
+            ) {
+                Spacer(Modifier.height(16.dp))
+
+                // 3 compact metric pills
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MetricTile(
+                        label = "总调用",
+                        value = totalCount.toString(),
+                        modifier = Modifier.weight(1f),
+                        onClick = { onMetricClick(MetricDetailType.TOTAL_CALLS) }
                     )
-                )
-            }
-
-            Spacer(Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.1f))
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "隐藏已被系统拒绝的试探记录",
-                    color = Color.White.copy(alpha = 0.9f),
-                    fontSize = 12.sp
-                )
-                Switch(
-                    checked = monitorStatus.hideRejected,
-                    onCheckedChange = onToggleHideRejected,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = Color(0xFF10B981),
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
-                        uncheckedBorderColor = Color.Transparent
+                    MetricTile(
+                        label = "后台触发",
+                        value = bgCount.toString(),
+                        modifier = Modifier.weight(1f),
+                        highlight = bgCount > 0,
+                        onClick = { onMetricClick(MetricDetailType.BACKGROUND_CALLS) }
                     )
-                )
+                    MetricTile(
+                        label = "涉及应用",
+                        value = appCount.toString(),
+                        modifier = Modifier.weight(1f),
+                        onClick = { onMetricClick(MetricDetailType.INVOLVED_APPS) }
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.1f))
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "过滤系统核心应用",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 12.sp
+                    )
+                    Switch(
+                        checked = monitorStatus.ignoreSystemApps,
+                        onCheckedChange = onToggleIgnoreSystem,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Color(0xFF10B981),
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
+                }
+
+                Spacer(Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.1f))
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "隐藏已被系统拒绝的试探记录",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 12.sp
+                    )
+                    Switch(
+                        checked = monitorStatus.hideRejected,
+                        onCheckedChange = onToggleHideRejected,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Color(0xFF10B981),
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
+                }
             }
         }
     }
@@ -586,12 +1141,14 @@ private fun MetricTile(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
-    highlight: Boolean = false
+    highlight: Boolean = false,
+    onClick: () -> Unit = {}
 ) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(Color.White.copy(alpha = 0.12f))
+            .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Text(
@@ -600,11 +1157,23 @@ private fun MetricTile(
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
-        Text(
-            text = label,
-            color = Color.White.copy(alpha = 0.72f),
-            fontSize = 11.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 11.sp
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.55f),
+                modifier = Modifier.size(14.dp)
+            )
+        }
     }
 }
 
@@ -672,12 +1241,15 @@ private fun SegmentedTabBar(
     selectedTab: Int,
     timelineCount: Int,
     appCount: Int,
+    blockedNetCount: Int = 0,
+    collapseProgress: Float = 0f,
     onSelect: (Int) -> Unit
 ) {
+    val verticalPadding = lerp(12.dp, 8.dp, collapseProgress)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = verticalPadding)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xFFE8ECF4))
             .padding(4.dp)
@@ -692,6 +1264,12 @@ private fun SegmentedTabBar(
             title = "按应用 ($appCount)",
             selected = selectedTab == 1,
             onClick = { onSelect(1) },
+            modifier = Modifier.weight(1f)
+        )
+        SegmentedItem(
+            title = if (blockedNetCount > 0) "联网 ($blockedNetCount)" else "联网管控",
+            selected = selectedTab == 2,
+            onClick = { onSelect(2) },
             modifier = Modifier.weight(1f)
         )
     }
@@ -713,14 +1291,16 @@ private fun SegmentedItem(
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(vertical = 9.dp),
+            .padding(vertical = 9.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = title,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) TextPrimary else TextSecondary
+            color = if (selected) TextPrimary else TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -728,7 +1308,8 @@ private fun SegmentedItem(
 @Composable
 private fun SearchBarField(
     query: String,
-    onQueryChange: (String) -> Unit
+    onQueryChange: (String) -> Unit,
+    placeholder: String = "搜索应用名、包名或敏感权限…"
 ) {
     Row(
         modifier = Modifier
@@ -750,7 +1331,7 @@ private fun SearchBarField(
         Box(modifier = Modifier.weight(1f)) {
             if (query.isEmpty()) {
                 Text(
-                    text = "搜索应用名、包名或敏感权限…",
+                    text = placeholder,
                     fontSize = 13.sp,
                     color = TextMuted
                 )
@@ -972,6 +1553,123 @@ private fun TimelineEventCard(event: PermEventEntity) {
 }
 
 @Composable
+private fun NetworkAppCard(
+    app: NetworkAppInfo,
+    isBusy: Boolean,
+    shizukuEnabled: Boolean,
+    onToggleNetwork: (Boolean) -> Unit,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val appIcon = remember(app.packageName) { AppIconCache.getIcon(context, app.packageName) }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = Color.White,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (app.isNetworkBlocked) Color(0xFFFECACA) else CardBorder
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (appIcon != null) {
+                Image(
+                    bitmap = appIcon,
+                    contentDescription = app.appName,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFF1F5F9)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = TextMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = app.appName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (app.isSystemApp) {
+                        StatusBadge("系统", Color(0xFFF1F5F9), TextSecondary)
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = app.packageName,
+                    fontSize = 11.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                StatusBadge(
+                    text = if (app.isNetworkBlocked) "已禁止联网" else "允许联网",
+                    bg = if (app.isNetworkBlocked) Color(0xFFFEE2E2) else Color(0xFFD1FAE5),
+                    fg = if (app.isNetworkBlocked) Color(0xFFDC2626) else Color(0xFF047857)
+                )
+            }
+
+            Spacer(Modifier.width(8.dp))
+
+            if (isBusy) {
+                CircularProgressIndicator(
+                    color = Color(0xFF1E3A8A),
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .size(20.dp)
+                )
+            } else {
+                Switch(
+                    checked = !app.isNetworkBlocked,
+                    enabled = shizukuEnabled,
+                    onCheckedChange = onToggleNetwork,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Color(0xFF10B981),
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = Color(0xFFEF4444).copy(alpha = 0.75f),
+                        uncheckedBorderColor = Color.Transparent
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AppSummaryCard(
     summary: AppPermSummary,
     onClick: () -> Unit
@@ -1121,6 +1819,232 @@ private fun EmptyStateCard(title: String, subtitle: String) {
                 fontSize = 12.sp,
                 color = TextSecondary
             )
+        }
+    }
+}
+
+@Composable
+private fun MetricDetailScreen(
+    type: MetricDetailType,
+    events: List<PermEventEntity>,
+    summaries: List<AppPermSummary>,
+    onBack: () -> Unit,
+    onSelectApp: (AppPermSummary) -> Unit
+) {
+    var selectedCategory by remember(type) { mutableStateOf<String?>(null) }
+    var sortByCount by remember(type) { mutableStateOf(true) }
+
+    val scopedEvents = remember(type, events) {
+        when (type) {
+            MetricDetailType.BACKGROUND_CALLS -> events.filter { it.procState.startsWith("后台") }
+            else -> events
+        }
+    }
+
+    val filteredEvents = remember(scopedEvents, selectedCategory) {
+        if (selectedCategory == null) scopedEvents
+        else scopedEvents.filter { it.category == selectedCategory }
+    }
+
+    val categoryCounts = remember(scopedEvents) {
+        scopedEvents.groupBy { it.category }
+            .map { (cat, list) -> cat to list.size }
+            .sortedByDescending { it.second }
+    }
+
+    val bgCount = remember(events) { events.count { it.procState.startsWith("后台") } }
+    val bgAppCount = remember(scopedEvents) { scopedEvents.map { it.packageName }.distinct().size }
+
+    val sortedSummaries = remember(summaries, sortByCount) {
+        if (sortByCount) {
+            summaries.sortedWith(compareByDescending<AppPermSummary> { it.totalCount }.thenByDescending { it.latestTime })
+        } else {
+            summaries.sortedByDescending { it.latestTime }
+        }
+    }
+
+    Scaffold(containerColor = SurfaceBg) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(bottom = innerPadding.calculateBottomPadding())
+        ) {
+            // Top bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回",
+                        tint = TextPrimary
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = type.title,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = when (type) {
+                            MetricDetailType.TOTAL_CALLS -> "共 ${events.size} 条敏感权限调用记录"
+                            MetricDetailType.BACKGROUND_CALLS -> "共 ${scopedEvents.size} 条后台敏感权限调用"
+                            MetricDetailType.INVOLVED_APPS -> "共 ${summaries.size} 个应用触发敏感权限"
+                        },
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+            }
+
+            // Overview card
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(18.dp),
+                color = Color.White,
+                border = BorderStroke(1.dp, CardBorder)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (type) {
+                            MetricDetailType.TOTAL_CALLS -> {
+                                DetailMetric("总调用", "${events.size} 次", Modifier.weight(1f), Color(0xFF1E3A8A))
+                                DetailMetric(
+                                    "后台触发",
+                                    "$bgCount 次",
+                                    Modifier.weight(1f),
+                                    if (bgCount > 0) Color(0xFFDC2626) else TextPrimary
+                                )
+                                DetailMetric("涉及应用", "${summaries.size} 个", Modifier.weight(1f), Color(0xFF0F766E))
+                            }
+                            MetricDetailType.BACKGROUND_CALLS -> {
+                                DetailMetric(
+                                    "后台触发",
+                                    "${scopedEvents.size} 次",
+                                    Modifier.weight(1f),
+                                    if (scopedEvents.isNotEmpty()) Color(0xFFDC2626) else TextPrimary
+                                )
+                                DetailMetric("涉及应用", "$bgAppCount 个", Modifier.weight(1f), Color(0xFF1E3A8A))
+                                DetailMetric("权限类别", "${categoryCounts.size} 类", Modifier.weight(1f), Color(0xFF0F766E))
+                            }
+                            MetricDetailType.INVOLVED_APPS -> {
+                                DetailMetric("涉及应用", "${summaries.size} 个", Modifier.weight(1f), Color(0xFF0F766E))
+                                DetailMetric("总调用", "${events.size} 次", Modifier.weight(1f), Color(0xFF1E3A8A))
+                                DetailMetric(
+                                    "后台触发",
+                                    "$bgCount 次",
+                                    Modifier.weight(1f),
+                                    if (bgCount > 0) Color(0xFFDC2626) else TextPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    if (type != MetricDetailType.INVOLVED_APPS && categoryCounts.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CategoryPill(
+                                label = "全部 (${scopedEvents.size})",
+                                icon = null,
+                                selected = selectedCategory == null,
+                                onClick = { selectedCategory = null }
+                            )
+                            categoryCounts.forEach { (cat, count) ->
+                                val style = styleForCategory(cat)
+                                CategoryPill(
+                                    label = "$cat ×$count",
+                                    icon = style.icon,
+                                    selected = selectedCategory == cat,
+                                    onClick = {
+                                        selectedCategory = if (selectedCategory == cat) null else cat
+                                    }
+                                )
+                            }
+                        }
+                    } else if (type == MetricDetailType.INVOLVED_APPS && summaries.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CategoryPill(
+                                label = "按调用次数排序",
+                                icon = null,
+                                selected = sortByCount,
+                                onClick = { sortByCount = true }
+                            )
+                            CategoryPill(
+                                label = "按最近活跃排序",
+                                icon = null,
+                                selected = !sortByCount,
+                                onClick = { sortByCount = false }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            if (type == MetricDetailType.INVOLVED_APPS) {
+                if (sortedSummaries.isEmpty()) {
+                    EmptyStateCard(
+                        title = "暂无涉及应用",
+                        subtitle = "开始监控后，触发敏感权限的应用会显示在这里"
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(sortedSummaries, key = { it.packageName }) { summary ->
+                            AppSummaryCard(
+                                summary = summary,
+                                onClick = { onSelectApp(summary) }
+                            )
+                        }
+                    }
+                }
+            } else {
+                if (filteredEvents.isEmpty()) {
+                    EmptyStateCard(
+                        title = if (type == MetricDetailType.BACKGROUND_CALLS) "暂无后台触发记录" else "暂无调用记录",
+                        subtitle = if (type == MetricDetailType.BACKGROUND_CALLS) {
+                            "当前没有应用在后台触发敏感权限"
+                        } else {
+                            "开始监控后，敏感权限调用记录会实时显示在这里"
+                        }
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(filteredEvents, key = { it.id }) { item ->
+                            TimelineEventCard(item)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1338,12 +2262,23 @@ private fun DetailMetric(
 }
 
 private fun openAppPermissionSettings(context: Context, packageName: String) {
-    val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
-        putExtra("extra_pkgname", packageName)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    val isSystemApp = runCatching {
+        val flags = context.packageManager.getApplicationInfo(packageName, 0).flags
+        (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+    }.getOrDefault(false)
+
     val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.fromParts("package", packageName, null)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    if (isSystemApp) {
+        runCatching { context.startActivity(fallbackIntent) }
+        return
+    }
+
+    val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+        putExtra("extra_pkgname", packageName)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     runCatching {

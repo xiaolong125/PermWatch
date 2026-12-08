@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -109,16 +110,27 @@ object NotificationHelper {
         val title = "$prefix${event.appName} · ${event.opLabel}$statusSuffix"
         val body = "${event.category} · ${event.procState} · $timeText · ${event.packageName}"
 
-        val settingsIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
-            putExtra("extra_pkgname", event.packageName)
+        val isSystemApp = runCatching {
+            val flags = context.packageManager.getApplicationInfo(event.packageName, 0).flags
+            (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        }.getOrDefault(false)
+
+        val fallbackSettingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", event.packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }.let { intent ->
-            if (intent.resolveActivity(context.packageManager) != null) {
-                intent
-            } else {
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.fromParts("package", event.packageName, null)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        val settingsIntent = if (isSystemApp) {
+            fallbackSettingsIntent
+        } else {
+            Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                putExtra("extra_pkgname", event.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }.let { intent ->
+                if (intent.resolveActivity(context.packageManager) != null) {
+                    intent
+                } else {
+                    fallbackSettingsIntent
                 }
             }
         }

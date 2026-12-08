@@ -66,6 +66,7 @@ class PermMonitorService : Service() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             if (service != null && service.pingBinder()) {
                 remoteService = IAppOpsMonitorService.Stub.asInterface(service)
+                activeRemoteService = remoteService
                 isBound = true
                 _status.value = _status.value.copy(isShizukuBound = true, lastError = null)
                 updateForegroundStatus("已连接 Shizuku，正在实时监控敏感权限")
@@ -75,6 +76,7 @@ class PermMonitorService : Service() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             remoteService = null
+            activeRemoteService = null
             isBound = false
             _status.value = _status.value.copy(
                 isShizukuBound = false,
@@ -262,6 +264,7 @@ class PermMonitorService : Service() {
             isBound = false
         }
         remoteService = null
+        activeRemoteService = null
         _status.value = _status.value.copy(isRunning = false, isShizukuBound = false)
         super.onDestroy()
     }
@@ -273,6 +276,11 @@ class PermMonitorService : Service() {
 
         @Volatile
         private var clearedAtMs: Long = 0L
+
+        @Volatile
+        private var activeRemoteService: IAppOpsMonitorService? = null
+
+        fun getRemoteService(): IAppOpsMonitorService? = activeRemoteService
 
         private val _status = MutableStateFlow(MonitorStatus())
         val status: StateFlow<MonitorStatus> = _status.asStateFlow()
