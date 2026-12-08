@@ -116,7 +116,7 @@ object NetworkPermissionManager {
         }
     }
 
-    private suspend fun <T> withShizukuService(
+    internal suspend fun <T> withShizukuService(
         block: (IAppOpsMonitorService) -> Result<T>
     ): Result<T> {
         val existing = PermMonitorService.getRemoteService()

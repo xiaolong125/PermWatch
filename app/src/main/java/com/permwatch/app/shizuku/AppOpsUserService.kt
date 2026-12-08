@@ -158,6 +158,102 @@ class AppOpsUserService : IAppOpsMonitorService.Stub {
         }
     }
 
+    override fun getPackageAppOps(packageName: String): String {
+        if (packageName.isBlank() || !packageName.matches(Regex("^[a-zA-Z0-9._-]+$"))) {
+            return "ERROR:Invalid package name"
+        }
+        return try {
+            val modes = readEffectiveAppOps(packageName, null)
+            modes.entries.joinToString(",") { "${it.key}=${it.value}" }
+        } catch (e: Exception) {
+            "ERROR:${e.message}"
+        }
+    }
+
+    override fun setPackageAppOpMode(packageName: String, opName: String, mode: String): String {
+        if (packageName.isBlank() || !packageName.matches(Regex("^[a-zA-Z0-9._-]+$"))) {
+            return "ERROR:Invalid package name"
+        }
+        if (opName.isBlank() || !opName.matches(Regex("^[A-Z0-9_]+$"))) {
+            return "ERROR:Invalid op name"
+        }
+        if (mode !in setOf("allow", "ignore", "deny", "foreground", "default")) {
+            return "ERROR:Invalid mode"
+        }
+        return try {
+            val uidRes = runCmd(arrayOf("cmd", "appops", "set", "--uid", packageName, opName, mode))
+            val pkgRes = runCmd(arrayOf("cmd", "appops", "set", packageName, opName, mode))
+            if (pkgRes.first != 0 && uidRes.first != 0) {
+                val msg = pkgRes.second.ifBlank { uidRes.second }.ifBlank { "exit=${pkgRes.first}" }
+                return "ERROR:$msg"
+            }
+            val actualMode = readEffectiveAppOps(packageName, opName)[opName] ?: "default"
+            if (mode == "default" || actualMode == mode) {
+                "OK:$actualMode"
+            } else {
+                "UNSUPPORTED:$actualMode"
+            }
+        } catch (e: Exception) {
+            "ERROR:${e.message}"
+        }
+    }
+
+    private fun readEffectiveAppOps(packageName: String, singleOp: String?): Map<String, String> {
+        val cmd = if (singleOp != null) {
+            arrayOf("cmd", "appops", "get", packageName, singleOp)
+        } else {
+            arrayOf("cmd", "appops", "get", packageName)
+        }
+        val process = Runtime.getRuntime().exec(cmd)
+        val modes = LinkedHashMap<String, String>()
+        try {
+            BufferedReader(InputStreamReader(process.inputStream), 8 * 1024).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val raw = line?.trim() ?: continue
+                    if (raw.isEmpty() || raw.startsWith("No operations")) continue
+                    val cleaned = if (raw.startsWith("Uid mode:")) {
+                        raw.removePrefix("Uid mode:").trim()
+                    } else {
+                        raw
+                    }
+                    val colonIdx = cleaned.indexOf(':')
+                    if (colonIdx <= 0) continue
+                    val opName = cleaned.substring(0, colonIdx).trim()
+                    if (singleOp != null) {
+                        if (opName != singleOp) continue
+                    } else if (opName !in SensitiveOps.WATCHED_NAMES) {
+                        continue
+                    }
+                    val modePart = cleaned.substring(colonIdx + 1)
+                        .trim()
+                        .substringBefore(';')
+                        .substringBefore(' ')
+                        .trim()
+                        .lowercase()
+                    if (modePart.isNotEmpty()) {
+                        val existing = modes[opName]
+                        if (existing == null || modeRestrictiveness(modePart) > modeRestrictiveness(existing)) {
+                            modes[opName] = modePart
+                        }
+                    }
+                }
+            }
+            process.waitFor()
+        } finally {
+            process.destroy()
+        }
+        return modes
+    }
+
+    private fun modeRestrictiveness(mode: String): Int = when (mode) {
+        "deny", "errored" -> 4
+        "ignore" -> 3
+        "foreground" -> 2
+        "allow" -> 1
+        else -> 0
+    }
+
     private fun runCmd(cmd: Array<String>): Pair<Int, String> {
         val process = Runtime.getRuntime().exec(cmd)
         val output = StringBuilder()

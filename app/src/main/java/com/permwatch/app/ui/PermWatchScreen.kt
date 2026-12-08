@@ -126,12 +126,18 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import com.permwatch.app.data.AppPermSummary
 import com.permwatch.app.data.PermEventEntity
+import com.permwatch.app.model.AppOpRecommender
 import com.permwatch.app.model.PermCategory
+import com.permwatch.app.model.SensitiveOpInfo
+import com.permwatch.app.model.SensitiveOps
 import com.permwatch.app.service.MonitorStatus
+import com.permwatch.app.shizuku.AppOpMode
+import com.permwatch.app.shizuku.AppOpsController
 import com.permwatch.app.shizuku.NetworkAppInfo
 import com.permwatch.app.shizuku.NetworkPermissionManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -190,6 +196,11 @@ fun PermWatchScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     var detailPackage by remember { mutableStateOf<AppPermSummary?>(null) }
     var activeMetricDetail by remember { mutableStateOf<MetricDetailType?>(null) }
+    var inspectingEvent by remember { mutableStateOf<PermEventEntity?>(null) }
+    var inspectingEventMode by remember { mutableStateOf<String?>(null) }
+    var inspectingEventLoading by remember { mutableStateOf(false) }
+
+    val shizukuAvailable = shizukuReady && shizukuGranted
 
     val timelineListState = rememberLazyListState()
     val appListState = rememberLazyListState()
@@ -422,6 +433,7 @@ fun PermWatchScreen(
         AppDetailScreen(
             summary = currentDetail,
             events = appEvents,
+            shizukuEnabled = shizukuAvailable,
             onBack = { detailPackage = null }
         )
         return
@@ -448,6 +460,7 @@ fun PermWatchScreen(
             type = currentMetricDetail,
             events = visibleEvents,
             summaries = visibleSummaries,
+            shizukuEnabled = shizukuAvailable,
             onBack = { activeMetricDetail = null },
             onSelectApp = { detailPackage = it }
         )
@@ -479,6 +492,82 @@ fun PermWatchScreen(
         if (isCurrentListEmpty && collapseOffsetPx > 0f) {
             animateCollapseTo(0f)
         }
+    }
+
+    val targetEvent = inspectingEvent
+    LaunchedEffect(targetEvent?.id, shizukuAvailable) {
+        if (targetEvent != null && shizukuAvailable) {
+            val fresh = AppOpsController.getPackageOps(targetEvent.packageName)
+                .getOrNull()?.get(targetEvent.opName)
+            inspectingEventMode = fresh ?: "default"
+            inspectingEventLoading = false
+        } else {
+            inspectingEventMode = null
+            inspectingEventLoading = false
+        }
+    }
+
+    fun openEventOpDialog(item: PermEventEntity) {
+        if (!shizukuAvailable) {
+            inspectingEventMode = null
+            inspectingEventLoading = false
+            inspectingEvent = item
+            return
+        }
+        val cachedOps = AppOpsController.getCachedOps(item.packageName)
+        if (cachedOps != null) {
+            inspectingEventMode = cachedOps[item.opName] ?: "default"
+            inspectingEventLoading = false
+            inspectingEvent = item
+        } else {
+            coroutineScope.launch {
+                val fetched = withTimeoutOrNull(300L) {
+                    AppOpsController.getPackageOps(item.packageName).getOrNull()
+                }
+                inspectingEventMode = if (fetched != null) fetched[item.opName] ?: "default" else null
+                inspectingEventLoading = fetched == null
+                inspectingEvent = item
+            }
+        }
+    }
+
+    if (targetEvent != null) {
+        AppOpModeDialog(
+            appName = targetEvent.appName,
+            packageName = targetEvent.packageName,
+            opName = targetEvent.opName,
+            opLabel = targetEvent.opLabel,
+            currentModeRaw = inspectingEventMode,
+            isLoadingMode = inspectingEventLoading,
+            shizukuEnabled = shizukuAvailable,
+            onDismiss = { inspectingEvent = null },
+            onSelectMode = { mode ->
+                val ev = targetEvent
+                inspectingEvent = null
+                coroutineScope.launch {
+                    val res = AppOpsController.setPackageOpMode(ev.packageName, ev.opName, mode)
+                    res.onSuccess { outcome ->
+                        val actualLabel = AppOpMode.fromRaw(outcome.actualModeRaw).label
+                        val msg = when {
+                            !outcome.applied ->
+                                "系统不支持将「${ev.opLabel}」设为「${mode.label}」，当前仍为「$actualLabel」，可改用静默拦截或前往系统设置"
+                            mode == AppOpMode.DEFAULT ->
+                                "已恢复「${ev.opLabel}」为系统默认（当前生效：$actualLabel）"
+                            else ->
+                                "已将「${ev.appName}」的「${ev.opLabel}」设为：${mode.label}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }.onFailure { e ->
+                        Toast.makeText(context, "设置失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onOpenSystemSettings = {
+                val pkg = targetEvent.packageName
+                inspectingEvent = null
+                openAppPermissionSettings(context, pkg)
+            }
+        )
     }
 
     val actionNetworkApp = selectedNetworkApp
@@ -770,7 +859,10 @@ fun PermWatchScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 items(filteredEvents, key = { it.id }) { item ->
-                                    TimelineEventCard(item)
+                                    TimelineEventCard(
+                                        event = item,
+                                        onClick = { openEventOpDialog(item) }
+                                    )
                                 }
                             }
                         }
@@ -1456,7 +1548,10 @@ private fun CategoryPill(
 }
 
 @Composable
-private fun TimelineEventCard(event: PermEventEntity) {
+private fun TimelineEventCard(
+    event: PermEventEntity,
+    onClick: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val appIcon = remember(event.packageName) { AppIconCache.getIcon(context, event.packageName) }
     val catStyle = remember(event.category) { styleForCategory(event.category) }
@@ -1466,7 +1561,13 @@ private fun TimelineEventCard(event: PermEventEntity) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { openAppPermissionSettings(context, event.packageName) },
+            .clickable {
+                if (onClick != null) {
+                    onClick()
+                } else {
+                    openAppPermissionSettings(context, event.packageName)
+                }
+            },
         shape = RoundedCornerShape(16.dp),
         color = Color.White,
         border = BorderStroke(
@@ -1887,11 +1988,93 @@ private fun MetricDetailScreen(
     type: MetricDetailType,
     events: List<PermEventEntity>,
     summaries: List<AppPermSummary>,
+    shizukuEnabled: Boolean,
     onBack: () -> Unit,
     onSelectApp: (AppPermSummary) -> Unit
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var selectedCategory by remember(type) { mutableStateOf<String?>(null) }
     var sortByCount by remember(type) { mutableStateOf(true) }
+    var inspectingEvent by remember { mutableStateOf<PermEventEntity?>(null) }
+    var inspectingEventMode by remember { mutableStateOf<String?>(null) }
+    var inspectingEventLoading by remember { mutableStateOf(false) }
+
+    val targetEvent = inspectingEvent
+    LaunchedEffect(targetEvent?.id, shizukuEnabled) {
+        if (targetEvent != null && shizukuEnabled) {
+            val fresh = AppOpsController.getPackageOps(targetEvent.packageName)
+                .getOrNull()?.get(targetEvent.opName)
+            inspectingEventMode = fresh ?: "default"
+            inspectingEventLoading = false
+        } else {
+            inspectingEventMode = null
+            inspectingEventLoading = false
+        }
+    }
+
+    fun openEventOpDialog(item: PermEventEntity) {
+        if (!shizukuEnabled) {
+            inspectingEventMode = null
+            inspectingEventLoading = false
+            inspectingEvent = item
+            return
+        }
+        val cachedOps = AppOpsController.getCachedOps(item.packageName)
+        if (cachedOps != null) {
+            inspectingEventMode = cachedOps[item.opName] ?: "default"
+            inspectingEventLoading = false
+            inspectingEvent = item
+        } else {
+            coroutineScope.launch {
+                val fetched = withTimeoutOrNull(300L) {
+                    AppOpsController.getPackageOps(item.packageName).getOrNull()
+                }
+                inspectingEventMode = if (fetched != null) fetched[item.opName] ?: "default" else null
+                inspectingEventLoading = fetched == null
+                inspectingEvent = item
+            }
+        }
+    }
+
+    if (targetEvent != null) {
+        AppOpModeDialog(
+            appName = targetEvent.appName,
+            packageName = targetEvent.packageName,
+            opName = targetEvent.opName,
+            opLabel = targetEvent.opLabel,
+            currentModeRaw = inspectingEventMode,
+            isLoadingMode = inspectingEventLoading,
+            shizukuEnabled = shizukuEnabled,
+            onDismiss = { inspectingEvent = null },
+            onSelectMode = { mode ->
+                val ev = targetEvent
+                inspectingEvent = null
+                coroutineScope.launch {
+                    val res = AppOpsController.setPackageOpMode(ev.packageName, ev.opName, mode)
+                    res.onSuccess { outcome ->
+                        val actualLabel = AppOpMode.fromRaw(outcome.actualModeRaw).label
+                        val msg = when {
+                            !outcome.applied ->
+                                "系统不支持将「${ev.opLabel}」设为「${mode.label}」，当前仍为「$actualLabel」，可改用静默拦截或前往系统设置"
+                            mode == AppOpMode.DEFAULT ->
+                                "已恢复「${ev.opLabel}」为系统默认（当前生效：$actualLabel）"
+                            else ->
+                                "已将「${ev.appName}」的「${ev.opLabel}」设为：${mode.label}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }.onFailure { e ->
+                        Toast.makeText(context, "设置失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onOpenSystemSettings = {
+                val pkg = targetEvent.packageName
+                inspectingEvent = null
+                openAppPermissionSettings(context, pkg)
+            }
+        )
+    }
 
     val scopedEvents = remember(type, events) {
         when (type) {
@@ -2099,7 +2282,10 @@ private fun MetricDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(filteredEvents, key = { it.id }) { item ->
-                            TimelineEventCard(item)
+                            TimelineEventCard(
+                                event = item,
+                                onClick = { openEventOpDialog(item) }
+                            )
                         }
                     }
                 }
@@ -2112,15 +2298,105 @@ private fun MetricDetailScreen(
 private fun AppDetailScreen(
     summary: AppPermSummary,
     events: List<PermEventEntity>,
+    shizukuEnabled: Boolean,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val appIcon = remember(summary.packageName) { AppIconCache.getIcon(context, summary.packageName) }
     val bgCount = remember(events) { events.count { it.procState.startsWith("后台") } }
+    val triggerCountByOp = remember(events) {
+        events.groupingBy { it.opName }.eachCount()
+    }
     val opCounts = remember(events) {
-        events.groupBy { it.opLabel to it.category }
-            .map { (key, list) -> Triple(key.first, key.second, list.size) }
+        events.groupBy { it.opName }
+            .map { (opName, list) ->
+                val first = list.first()
+                Triple(opName, first.opLabel to first.category, list.size)
+            }
             .sortedByDescending { it.third }
+    }
+
+    var detailTab by remember(summary.packageName) { mutableIntStateOf(0) }
+    var opModes by remember(summary.packageName) {
+        mutableStateOf(AppOpsController.getCachedOps(summary.packageName) ?: emptyMap())
+    }
+    var opsLoading by remember(summary.packageName) { mutableStateOf(false) }
+    var busyOpName by remember(summary.packageName) { mutableStateOf<String?>(null) }
+    var editingOp by remember(summary.packageName) { mutableStateOf<SensitiveOpInfo?>(null) }
+
+    fun refreshPackageOps() {
+        if (!shizukuEnabled) return
+        coroutineScope.launch {
+            opsLoading = true
+            AppOpsController.getPackageOps(summary.packageName).onSuccess { map ->
+                opModes = map
+            }
+            opsLoading = false
+        }
+    }
+
+    LaunchedEffect(summary.packageName, shizukuEnabled) {
+        if (shizukuEnabled) {
+            refreshPackageOps()
+        }
+    }
+
+    val sortedOps = remember(triggerCountByOp, opModes) {
+        SensitiveOps.ALL.sortedWith(
+            compareByDescending<SensitiveOpInfo> { triggerCountByOp[it.opName] ?: 0 }
+                .thenByDescending {
+                    when (opModes[it.opName]?.lowercase()) {
+                        "ignore", "deny" -> 2
+                        "foreground", "allow" -> 1
+                        else -> 0
+                    }
+                }
+        )
+    }
+
+    val currentEditOp = editingOp
+    if (currentEditOp != null) {
+        AppOpModeDialog(
+            appName = summary.appName,
+            packageName = summary.packageName,
+            opName = currentEditOp.opName,
+            opLabel = currentEditOp.label,
+            currentModeRaw = opModes[currentEditOp.opName],
+            isLoadingMode = opsLoading && opModes.isEmpty(),
+            shizukuEnabled = shizukuEnabled,
+            onDismiss = { editingOp = null },
+            onSelectMode = { mode ->
+                val op = currentEditOp
+                editingOp = null
+                busyOpName = op.opName
+                coroutineScope.launch {
+                    val res = AppOpsController.setPackageOpMode(summary.packageName, op.opName, mode)
+                    busyOpName = null
+                    res.onSuccess { outcome ->
+                        opModes = opModes.toMutableMap().apply {
+                            if (outcome.actualModeRaw == "default") remove(op.opName) else put(op.opName, outcome.actualModeRaw)
+                        }
+                        val actualLabel = AppOpMode.fromRaw(outcome.actualModeRaw).label
+                        val msg = when {
+                            !outcome.applied ->
+                                "系统不支持将「${op.label}」设为「${mode.label}」，当前仍为「$actualLabel」，可改用静默拦截或前往系统设置"
+                            mode == AppOpMode.DEFAULT ->
+                                "已恢复「${op.label}」为系统默认（当前生效：$actualLabel）"
+                            else ->
+                                "已将「${op.label}」设为：${mode.label}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }.onFailure { e ->
+                        Toast.makeText(context, "设置失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onOpenSystemSettings = {
+                editingOp = null
+                openAppPermissionSettings(context, summary.packageName)
+            }
+        )
     }
 
     Scaffold(containerColor = SurfaceBg) { innerPadding ->
@@ -2207,7 +2483,7 @@ private fun AppDetailScreen(
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text("管理权限", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("系统设置", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 
@@ -2243,12 +2519,17 @@ private fun AppDetailScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            opCounts.forEach { (opLabel, category, count) ->
+                            opCounts.forEach { (opName, labelAndCat, count) ->
+                                val (opLabel, category) = labelAndCat
                                 val style = styleForCategory(category)
+                                val opInfo = SensitiveOps.BY_NAME[opName]
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(style.bg)
+                                        .clickable(enabled = opInfo != null) {
+                                            if (opInfo != null) editingOp = opInfo
+                                        }
                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -2272,25 +2553,327 @@ private fun AppDetailScreen(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
-
-            if (events.isEmpty()) {
-                EmptyStateCard(
-                    title = "暂无可见记录",
-                    subtitle = "该应用当前没有符合筛选条件的敏感权限调用记录"
+            // Detail sub-tab switcher: 调用记录 vs 单项拦截
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFFE8ECF4))
+                    .padding(4.dp)
+            ) {
+                SegmentedItem(
+                    title = "调用记录 (${events.size})",
+                    selected = detailTab == 0,
+                    onClick = { detailTab = 0 },
+                    modifier = Modifier.weight(1f)
                 )
+                SegmentedItem(
+                    title = "AppOps 单项拦截",
+                    selected = detailTab == 1,
+                    onClick = { detailTab = 1 },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (detailTab == 0) {
+                if (events.isEmpty()) {
+                    EmptyStateCard(
+                        title = "暂无可见记录",
+                        subtitle = "该应用当前没有符合筛选条件的敏感权限调用记录"
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(events, key = { it.id }) { item ->
+                            TimelineEventCard(
+                                event = item,
+                                onClick = {
+                                    val opInfo = SensitiveOps.BY_NAME[item.opName]
+                                    if (opInfo != null) {
+                                        editingOp = opInfo
+                                    } else {
+                                        openAppPermissionSettings(context, item.packageName)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(events, key = { it.id }) { item ->
-                        TimelineEventCard(item)
+                    if (!shizukuEnabled) {
+                        item(key = "shizuku_hint") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFFFFBEB),
+                                border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "需要 Shizuku 授权后才能直接修改 AppOps 拦截模式",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF92400E),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
+                    }
+                    items(sortedOps, key = { it.opName }) { opInfo ->
+                        val triggerCount = triggerCountByOp[opInfo.opName] ?: 0
+                        val modeRaw = opModes[opInfo.opName]
+                        AppOpControlRow(
+                            opInfo = opInfo,
+                            triggerCount = triggerCount,
+                            modeRaw = modeRaw,
+                            isBusy = busyOpName == opInfo.opName,
+                            onClick = { editingOp = opInfo }
+                        )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun AppOpControlRow(
+    opInfo: SensitiveOpInfo,
+    triggerCount: Int,
+    modeRaw: String?,
+    isBusy: Boolean,
+    onClick: () -> Unit
+) {
+    val style = remember(opInfo.category) { styleForCategory(opInfo.category.label) }
+    val mode = AppOpMode.fromRaw(modeRaw)
+    val (modeText, modeBg, modeFg) = when (mode) {
+        AppOpMode.IGNORE -> Triple("已拦截", Color(0xFFFEE2E2), Color(0xFFDC2626))
+        AppOpMode.FOREGROUND -> Triple("仅前台", Color(0xFFDBEAFE), Color(0xFF1D4ED8))
+        AppOpMode.ALLOW -> Triple("已允许", Color(0xFFD1FAE5), Color(0xFF047857))
+        AppOpMode.DEFAULT -> Triple("系统默认", Color(0xFFF1F5F9), TextSecondary)
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = Color.White,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (mode == AppOpMode.IGNORE) Color(0xFFFECACA) else CardBorder
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(style.bg),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = style.icon,
+                    contentDescription = null,
+                    tint = style.fg,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Spacer(Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = opInfo.label,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (triggerCount > 0) {
+                        StatusBadge("触发 $triggerCount 次", Color(0xFFEFF6FF), Color(0xFF1D4ED8))
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = opInfo.opName,
+                    fontSize = 11.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(Modifier.width(8.dp))
+
+            if (isBusy) {
+                CircularProgressIndicator(
+                    color = Color(0xFF1E3A8A),
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 10.dp)
+                        .size(18.dp)
+                )
+            } else {
+                StatusBadge(modeText, modeBg, modeFg)
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = TextMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppOpModeDialog(
+    appName: String,
+    packageName: String,
+    opName: String,
+    opLabel: String,
+    currentModeRaw: String?,
+    isLoadingMode: Boolean,
+    shizukuEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onSelectMode: (AppOpMode) -> Unit,
+    onOpenSystemSettings: () -> Unit
+) {
+    val context = LocalContext.current
+    val currentMode = AppOpMode.fromRaw(currentModeRaw)
+    val recommendation = remember(packageName, appName, opName) {
+        AppOpRecommender.recommend(context, packageName, appName, opName)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = opLabel,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = TextPrimary
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "$appName · $opName",
+                    fontSize = 11.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFF0FDF4),
+                    border = BorderStroke(1.dp, Color(0xFFBBF7D0)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "推荐「${recommendation.mode.label}」：${recommendation.reason}",
+                        fontSize = 11.sp,
+                        color = Color(0xFF166534),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+
+                if (!shizukuEnabled) {
+                    Text(
+                        text = "未连接 Shizuku，无法直接修改 AppOps；你可以点击下方按钮前往系统设置调整。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF92400E)
+                    )
+                }
+
+                AppOpMode.entries.forEach { mode ->
+                    val isSelected = !isLoadingMode && currentModeRaw != null && currentMode == mode
+                    val isRecommended = recommendation.mode == mode
+                    val accent = when (mode) {
+                        AppOpMode.IGNORE -> Color(0xFFDC2626)
+                        AppOpMode.FOREGROUND -> Color(0xFF1D4ED8)
+                        AppOpMode.ALLOW -> Color(0xFF047857)
+                        AppOpMode.DEFAULT -> TextSecondary
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = shizukuEnabled) { onSelectMode(mode) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) accent.copy(alpha = 0.08f) else SurfaceBg,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) accent else CardBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (shizukuEnabled) accent else TextMuted
+                                    )
+                                    if (isRecommended) {
+                                        StatusBadge("推荐", Color(0xFFDCFCE7), Color(0xFF15803D))
+                                    }
+                                    if (isSelected) {
+                                        StatusBadge("当前", accent.copy(alpha = 0.14f), accent)
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = mode.description,
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOpenSystemSettings) {
+                Text("系统设置", color = Color(0xFF1E3A8A), fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable
