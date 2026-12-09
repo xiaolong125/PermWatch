@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
     private val shizukuReady = mutableStateOf(false)
     private val shizukuGranted = mutableStateOf(false)
     private val notifGranted = mutableStateOf(true)
+    private var manuallyStopped = false
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
 
     private val permResultListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
         shizukuGranted.value = grantResult == PackageManager.PERMISSION_GRANTED
+        maybeAutoStartMonitor()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,7 +75,7 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 val monitorStatus by PermMonitorService.status.collectAsState()
-                val events by dao.observeRecentEvents(500).collectAsState(initial = emptyList())
+                val events by dao.observeRecentEvents(2000).collectAsState(initial = emptyList())
                 val summaries by dao.observeAppSummaries().collectAsState(initial = emptyList())
                 val scope = rememberCoroutineScope()
 
@@ -88,16 +90,28 @@ class MainActivity : ComponentActivity() {
                     onRequestNotification = { requestNotificationPermission() },
                     onToggleMonitor = {
                         if (monitorStatus.isRunning) {
+                            manuallyStopped = true
                             PermMonitorService.stop(this)
                         } else {
+                            manuallyStopped = false
                             PermMonitorService.start(this)
                         }
                     },
                     onToggleIgnoreSystem = { ignore ->
-                        PermMonitorService.setIgnoreSystemApps(ignore)
+                        PermMonitorService.setIgnoreSystemApps(this, ignore)
                     },
                     onToggleHideRejected = { hide ->
-                        PermMonitorService.setHideRejected(hide)
+                        PermMonitorService.setHideRejected(this, hide)
+                    },
+                    onToggleNotifyBgOnly = { bgOnly ->
+                        PermMonitorService.setNotifyBackgroundOnly(this, bgOnly)
+                    },
+                    onToggleAutoStart = { enabled ->
+                        PermMonitorService.setAutoStartMonitor(this, enabled)
+                        if (enabled) {
+                            manuallyStopped = false
+                            maybeAutoStartMonitor()
+                        }
                     },
                     onClearAll = {
                         PermMonitorService.markClearedNow(this)
@@ -127,6 +141,16 @@ class MainActivity : ComponentActivity() {
         shizukuGranted.value = alive &&
             runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }
                 .getOrDefault(false)
+        maybeAutoStartMonitor()
+    }
+
+    private fun maybeAutoStartMonitor() {
+        if (manuallyStopped) return
+        val status = PermMonitorService.status.value
+        if (!status.autoStartMonitor || status.isRunning) return
+        if (shizukuReady.value && shizukuGranted.value) {
+            runCatching { PermMonitorService.start(this) }
+        }
     }
 
     private fun requestShizukuPermission() {

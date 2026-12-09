@@ -51,6 +51,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -188,12 +189,16 @@ fun PermWatchScreen(
     onToggleMonitor: () -> Unit,
     onToggleIgnoreSystem: (Boolean) -> Unit,
     onToggleHideRejected: (Boolean) -> Unit,
+    onToggleNotifyBgOnly: (Boolean) -> Unit,
+    onToggleAutoStart: (Boolean) -> Unit,
     onClearAll: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var selectedCategory by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var showClearDialog by remember { mutableStateOf(false) }
+    var showAuditScreen by remember { mutableStateOf(false) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
     var detailPackage by remember { mutableStateOf<AppPermSummary?>(null) }
     var activeMetricDetail by remember { mutableStateOf<MetricDetailType?>(null) }
     var inspectingEvent by remember { mutableStateOf<PermEventEntity?>(null) }
@@ -210,6 +215,8 @@ fun PermWatchScreen(
     val context = LocalContext.current
 
     var networkApps by remember { mutableStateOf<List<NetworkAppInfo>>(emptyList()) }
+    var pendingRestorePackages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var restoringRules by remember { mutableStateOf(false) }
     var networkLoading by remember { mutableStateOf(false) }
     var networkQuery by remember { mutableStateOf("") }
     var networkOnlyBlocked by remember { mutableStateOf(false) }
@@ -221,14 +228,36 @@ fun PermWatchScreen(
         if (networkLoading) return
         coroutineScope.launch {
             networkLoading = true
-            val (apps, err) = NetworkPermissionManager.loadInternetApps(
+            val snapshot = NetworkPermissionManager.loadInternetApps(
                 context = context,
                 shizukuAvailable = shizukuReady && shizukuGranted
             )
-            networkApps = apps
+            networkApps = snapshot.apps
+            pendingRestorePackages = snapshot.pendingRestorePackages
             networkLoading = false
-            if (err != null && shizukuReady && shizukuGranted) {
-                Toast.makeText(context, "读取联网状态失败: $err", Toast.LENGTH_SHORT).show()
+            if (snapshot.errorMsg != null && shizukuReady && shizukuGranted) {
+                Toast.makeText(context, "读取联网状态失败: ${snapshot.errorMsg}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun restoreSavedNetworkRules() {
+        val targets = pendingRestorePackages
+        if (targets.isEmpty() || restoringRules) return
+        restoringRules = true
+        coroutineScope.launch {
+            val res = NetworkPermissionManager.restoreBlockedPackages(targets)
+            restoringRules = false
+            res.onSuccess { (ok, fail) ->
+                val msg = if (fail == 0) {
+                    "已恢复 $ok 个应用的禁网规则"
+                } else {
+                    "已恢复 $ok 个，$fail 个失败"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                refreshNetworkApps()
+            }.onFailure { e ->
+                Toast.makeText(context, "恢复失败: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -241,16 +270,17 @@ fun PermWatchScreen(
         if (app.packageName in togglingPackages) return
         togglingPackages = togglingPackages + app.packageName
         coroutineScope.launch {
-            val result = NetworkPermissionManager.setAppNetworking(app.packageName, enableNetwork)
+            val result = NetworkPermissionManager.setAppNetworking(context, app.packageName, enableNetwork)
             togglingPackages = togglingPackages - app.packageName
             result.onSuccess {
                 networkApps = networkApps.map {
                     if (it.packageName == app.packageName) {
-                        it.copy(isNetworkBlocked = !enableNetwork)
+                        it.copy(isNetworkBlocked = !enableNetwork, isSavedBlocked = !enableNetwork)
                     } else {
                         it
                     }
                 }
+                pendingRestorePackages = pendingRestorePackages.filterNot { it == app.packageName }
                 Toast.makeText(
                     context,
                     if (enableNetwork) "已恢复「${app.appName}」联网权限" else "已关闭「${app.appName}」联网权限",
@@ -453,6 +483,56 @@ fun PermWatchScreen(
             .sortedByDescending { it.latestTime }
     }
 
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("清空监控记录", fontWeight = FontWeight.SemiBold) },
+            text = { Text("确定要清空当前已保存的 ${events.size} 条敏感权限调用记录吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDialog = false
+                        onClearAll()
+                    }
+                ) {
+                    Text("清空", color = Color(0xFFDC2626), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showSettingsScreen) {
+        BackHandler { showSettingsScreen = false }
+        SettingsScreen(
+            monitorStatus = monitorStatus,
+            shizukuReady = shizukuReady,
+            shizukuGranted = shizukuGranted,
+            totalSavedEvents = events.size,
+            onBack = { showSettingsScreen = false },
+            onToggleIgnoreSystem = onToggleIgnoreSystem,
+            onToggleHideRejected = onToggleHideRejected,
+            onToggleNotifyBgOnly = onToggleNotifyBgOnly,
+            onToggleAutoStart = onToggleAutoStart,
+            onRequestClearAll = { showClearDialog = true }
+        )
+        return
+    }
+
+    if (showAuditScreen) {
+        BackHandler { showAuditScreen = false }
+        PrivacyAuditScreen(
+            events = visibleEvents,
+            onBack = { showAuditScreen = false },
+            onSelectApp = { detailPackage = it }
+        )
+        return
+    }
+
     val currentMetricDetail = activeMetricDetail
     if (currentMetricDetail != null) {
         BackHandler { activeMetricDetail = null }
@@ -634,29 +714,6 @@ fun PermWatchScreen(
         )
     }
 
-    if (showClearDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            title = { Text("清空监控记录", fontWeight = FontWeight.SemiBold) },
-            text = { Text("确定要清空当前已保存的 ${events.size} 条敏感权限调用记录吗？") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showClearDialog = false
-                        onClearAll()
-                    }
-                ) {
-                    Text("清空", color = Color(0xFFDC2626), fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消")
-                }
-            }
-        )
-    }
-
     val collapsedTopGap = lerp(0.dp, 8.dp, collapseProgress)
 
     Scaffold(
@@ -722,17 +779,33 @@ fun PermWatchScreen(
                         }
                     }
 
-                    if (events.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(
                             shape = CircleShape,
                             color = Color.White,
                             border = BorderStroke(1.dp, CardBorder),
                             modifier = Modifier.size(38.dp)
                         ) {
-                            IconButton(onClick = { showClearDialog = true }) {
+                            IconButton(onClick = { showAuditScreen = true }) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "清空记录",
+                                    imageVector = Icons.Rounded.BarChart,
+                                    contentDescription = "隐私审计与统计",
+                                    tint = Color(0xFF1E3A8A),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White,
+                            border = BorderStroke(1.dp, CardBorder),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            IconButton(onClick = { showSettingsScreen = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "设置",
                                     tint = TextSecondary,
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -760,9 +833,7 @@ fun PermWatchScreen(
                         animateCollapseTo(target)
                     },
                     onMetricClick = { activeMetricDetail = it },
-                    onToggleMonitor = onToggleMonitor,
-                    onToggleIgnoreSystem = onToggleIgnoreSystem,
-                    onToggleHideRejected = onToggleHideRejected
+                    onToggleMonitor = onToggleMonitor
                 )
 
                 // Actionable warning banner if permissions are missing
@@ -840,6 +911,49 @@ fun PermWatchScreen(
                             }
 
                             Spacer(Modifier.height(4.dp))
+
+                            if (pendingRestorePackages.isNotEmpty()) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xFFFFFBEB),
+                                    border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "有 ${pendingRestorePackages.size} 个禁网规则未生效",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFF92400E)
+                                            )
+                                            Text(
+                                                text = "设备重启后系统防火墙链会重置，可一键恢复",
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFB45309)
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { restoreSavedNetworkRules() },
+                                            enabled = !restoringRules
+                                        ) {
+                                            Text(
+                                                text = if (restoringRules) "恢复中…" else "一键恢复",
+                                                color = Color(0xFFB45309),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if (filteredEvents.isEmpty()) {
@@ -944,6 +1058,49 @@ fun PermWatchScreen(
                             }
 
                             Spacer(Modifier.height(4.dp))
+
+                            if (pendingRestorePackages.isNotEmpty()) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xFFFFFBEB),
+                                    border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "有 ${pendingRestorePackages.size} 个禁网规则未生效",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFF92400E)
+                                            )
+                                            Text(
+                                                text = "设备重启后系统防火墙链会重置，可一键恢复",
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFB45309)
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { restoreSavedNetworkRules() },
+                                            enabled = !restoringRules
+                                        ) {
+                                            Text(
+                                                text = if (restoringRules) "恢复中…" else "一键恢复",
+                                                color = Color(0xFFB45309),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if (networkLoading && networkApps.isEmpty()) {
@@ -1026,9 +1183,7 @@ private fun HeroMonitorCard(
     onBodyFullHeight: (Int) -> Unit,
     onToggleCollapse: () -> Unit,
     onMetricClick: (MetricDetailType) -> Unit,
-    onToggleMonitor: () -> Unit,
-    onToggleIgnoreSystem: (Boolean) -> Unit,
-    onToggleHideRejected: (Boolean) -> Unit
+    onToggleMonitor: () -> Unit
 ) {
     val isActive = monitorStatus.isRunning
     val isMostlyCollapsed = collapseProgress > 0.5f
@@ -1144,6 +1299,7 @@ private fun HeroMonitorCard(
                             text = monitorStatus.lastError ?: when {
                                 !shizukuReady -> "请先打开 Shizuku 并启动服务"
                                 !shizukuGranted -> "需要授予 Shizuku 权限"
+                                isActive && monitorStatus.notifyBackgroundOnly -> "仅后台敏感调用弹窗提醒，前台正常使用仅记录"
                                 isActive -> "新触发的敏感权限将实时推送通知"
                                 else -> "Shizuku 已就绪，点击右侧启动"
                             },
@@ -1192,7 +1348,7 @@ private fun HeroMonitorCard(
                     onFullHeight = onBodyFullHeight
                 )
             ) {
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
 
                 // 3 compact metric pills
                 Row(
@@ -1217,64 +1373,6 @@ private fun HeroMonitorCard(
                         value = appCount.toString(),
                         modifier = Modifier.weight(1f),
                         onClick = { onMetricClick(MetricDetailType.INVOLVED_APPS) }
-                    )
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.1f))
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "过滤系统核心应用",
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 12.sp
-                    )
-                    Switch(
-                        checked = monitorStatus.ignoreSystemApps,
-                        onCheckedChange = onToggleIgnoreSystem,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = Color(0xFF10B981),
-                            uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
-                            uncheckedBorderColor = Color.Transparent
-                        )
-                    )
-                }
-
-                Spacer(Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.1f))
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "隐藏已被系统拒绝的试探记录",
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 12.sp
-                    )
-                    Switch(
-                        checked = monitorStatus.hideRejected,
-                        onCheckedChange = onToggleHideRejected,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = Color(0xFF10B981),
-                            uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color.White.copy(alpha = 0.25f),
-                            uncheckedBorderColor = Color.Transparent
-                        )
                     )
                 }
             }
@@ -1553,7 +1651,7 @@ private fun TimelineEventCard(
     onClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val appIcon = remember(event.packageName) { AppIconCache.getIcon(context, event.packageName) }
+    val appIcon = rememberAppIcon(event.packageName)
     val catStyle = remember(event.category) { styleForCategory(event.category) }
     val isBackground = event.procState.startsWith("后台")
     val timeLabel = remember(event.accessTime) { formatRelativeTime(event.accessTime) }
@@ -1720,8 +1818,7 @@ private fun NetworkAppCard(
     onToggleNetwork: (Boolean) -> Unit,
     onClick: () -> Unit
 ) {
-    val context = LocalContext.current
-    val appIcon = remember(app.packageName) { AppIconCache.getIcon(context, app.packageName) }
+    val appIcon = rememberAppIcon(app.packageName)
 
     Surface(
         modifier = Modifier
@@ -1834,8 +1931,7 @@ private fun AppSummaryCard(
     summary: AppPermSummary,
     onClick: () -> Unit
 ) {
-    val context = LocalContext.current
-    val appIcon = remember(summary.packageName) { AppIconCache.getIcon(context, summary.packageName) }
+    val appIcon = rememberAppIcon(summary.packageName)
     val timeLabel = remember(summary.latestTime) { formatRelativeTime(summary.latestTime) }
 
     Surface(
@@ -2303,7 +2399,7 @@ private fun AppDetailScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val appIcon = remember(summary.packageName) { AppIconCache.getIcon(context, summary.packageName) }
+    val appIcon = rememberAppIcon(summary.packageName)
     val bgCount = remember(events) { events.count { it.procState.startsWith("后台") } }
     val triggerCountByOp = remember(events) {
         events.groupingBy { it.opName }.eachCount()
@@ -2760,8 +2856,11 @@ private fun AppOpModeDialog(
 ) {
     val context = LocalContext.current
     val currentMode = AppOpMode.fromRaw(currentModeRaw)
-    val recommendation = remember(packageName, appName, opName) {
-        AppOpRecommender.recommend(context, packageName, appName, opName)
+    val availableModes = remember(opName, currentModeRaw) {
+        AppOpsController.availableModesFor(opName, currentModeRaw)
+    }
+    val recommendation = remember(packageName, appName, opName, availableModes) {
+        AppOpRecommender.recommend(context, packageName, appName, opName, availableModes)
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2807,7 +2906,7 @@ private fun AppOpModeDialog(
                     )
                 }
 
-                AppOpMode.entries.forEach { mode ->
+                availableModes.forEach { mode ->
                     val isSelected = !isLoadingMode && currentModeRaw != null && currentMode == mode
                     val isRecommended = recommendation.mode == mode
                     val accent = when (mode) {

@@ -17,23 +17,24 @@ data class SensitiveOpInfo(
     val opName: String,
     val label: String,
     val category: PermCategory,
-    val highRisk: Boolean = false
+    val highRisk: Boolean = false,
+    val supportsForeground: Boolean = false
 )
 
 object SensitiveOps {
     val ALL: List<SensitiveOpInfo> = listOf(
-        SensitiveOpInfo("CAMERA", "使用相机", PermCategory.CAMERA, highRisk = true),
-        SensitiveOpInfo("PHONE_CALL_CAMERA", "通话相机", PermCategory.CAMERA, highRisk = true),
+        SensitiveOpInfo("CAMERA", "使用相机", PermCategory.CAMERA, highRisk = true, supportsForeground = true),
+        SensitiveOpInfo("PHONE_CALL_CAMERA", "通话相机", PermCategory.CAMERA, highRisk = true, supportsForeground = true),
 
-        SensitiveOpInfo("RECORD_AUDIO", "使用麦克风录音", PermCategory.MICROPHONE, highRisk = true),
-        SensitiveOpInfo("PHONE_CALL_MICROPHONE", "通话麦克风", PermCategory.MICROPHONE, highRisk = true),
+        SensitiveOpInfo("RECORD_AUDIO", "使用麦克风录音", PermCategory.MICROPHONE, highRisk = true, supportsForeground = true),
+        SensitiveOpInfo("PHONE_CALL_MICROPHONE", "通话麦克风", PermCategory.MICROPHONE, highRisk = true, supportsForeground = true),
 
-        SensitiveOpInfo("FINE_LOCATION", "获取精确定位", PermCategory.LOCATION, highRisk = true),
-        SensitiveOpInfo("COARSE_LOCATION", "获取大致定位", PermCategory.LOCATION, highRisk = true),
-        SensitiveOpInfo("MONITOR_LOCATION", "监听位置变化", PermCategory.LOCATION, highRisk = true),
-        SensitiveOpInfo("MONITOR_HIGH_POWER_LOCATION", "高精度定位监听", PermCategory.LOCATION, highRisk = true),
+        SensitiveOpInfo("FINE_LOCATION", "获取精确定位", PermCategory.LOCATION, highRisk = true, supportsForeground = true),
+        SensitiveOpInfo("COARSE_LOCATION", "获取大致定位", PermCategory.LOCATION, highRisk = true, supportsForeground = true),
+        SensitiveOpInfo("MONITOR_LOCATION", "监听位置变化", PermCategory.LOCATION, highRisk = true, supportsForeground = true),
+        SensitiveOpInfo("MONITOR_HIGH_POWER_LOCATION", "高精度定位监听", PermCategory.LOCATION, highRisk = true, supportsForeground = true),
 
-        SensitiveOpInfo("READ_CLIPBOARD", "读取剪贴板", PermCategory.CLIPBOARD, highRisk = true),
+        SensitiveOpInfo("READ_CLIPBOARD", "读取剪贴板", PermCategory.CLIPBOARD, highRisk = true, supportsForeground = true),
 
         SensitiveOpInfo("READ_CONTACTS", "读取通讯录", PermCategory.CONTACTS, highRisk = true),
         SensitiveOpInfo("WRITE_CONTACTS", "修改通讯录", PermCategory.CONTACTS, highRisk = true),
@@ -54,7 +55,7 @@ object SensitiveOps {
         SensitiveOpInfo("READ_MEDIA_AUDIO", "读取音频文件", PermCategory.STORAGE, highRisk = false),
         SensitiveOpInfo("MANAGE_EXTERNAL_STORAGE", "访问所有文件", PermCategory.STORAGE, highRisk = false),
 
-        SensitiveOpInfo("BODY_SENSORS", "读取身体传感器", PermCategory.SENSORS, highRisk = false),
+        SensitiveOpInfo("BODY_SENSORS", "读取身体传感器", PermCategory.SENSORS, highRisk = false, supportsForeground = true),
         SensitiveOpInfo("ACTIVITY_RECOGNITION", "识别健身运动", PermCategory.SENSORS, highRisk = false),
 
         SensitiveOpInfo("SYSTEM_ALERT_WINDOW", "显示悬浮窗", PermCategory.OTHER, highRisk = false),

@@ -1,7 +1,9 @@
 package com.permwatch.app.shizuku
 
+import com.permwatch.app.model.SensitiveOps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 enum class AppOpMode(
@@ -32,10 +34,23 @@ data class AppOpSetOutcome(
 object AppOpsController {
 
     private val cache = ConcurrentHashMap<String, Map<String, String>>()
+    private val runtimeUnsupportedModes = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     fun getCachedOps(packageName: String): Map<String, String>? = cache[packageName]
 
     fun getCachedMode(packageName: String, opName: String): String? = cache[packageName]?.get(opName)
+
+    fun availableModesFor(opName: String, currentModeRaw: String?): List<AppOpMode> {
+        val opInfo = SensitiveOps.BY_NAME[opName]
+        val supportsForeground = opInfo?.supportsForeground ?: false
+        val currentMode = if (currentModeRaw != null) AppOpMode.fromRaw(currentModeRaw) else null
+
+        return AppOpMode.entries.filter { mode ->
+            if (mode == currentMode) return@filter true
+            if (mode == AppOpMode.FOREGROUND && !supportsForeground) return@filter false
+            !runtimeUnsupportedModes.contains("$opName:${mode.cliValue}")
+        }
+    }
 
     suspend fun getPackageOps(packageName: String): Result<Map<String, String>> =
         withContext(Dispatchers.IO) {
@@ -75,6 +90,7 @@ object AppOpsController {
                 }
                 resp.startsWith("UNSUPPORTED:") -> {
                     val actual = resp.removePrefix("UNSUPPORTED:").ifBlank { "default" }
+                    runtimeUnsupportedModes.add("$opName:${mode.cliValue}")
                     updateCache(packageName, opName, actual)
                     Result.success(AppOpSetOutcome(applied = false, actualModeRaw = actual))
                 }

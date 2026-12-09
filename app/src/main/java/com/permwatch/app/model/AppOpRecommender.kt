@@ -28,13 +28,14 @@ object AppOpRecommender {
         context: Context,
         packageName: String,
         appName: String,
-        opName: String
+        opName: String,
+        availableModes: List<AppOpMode> = AppOpMode.entries
     ): AppOpRecommendation {
         val kind = classifyApp(context, packageName, appName)
         val opInfo = SensitiveOps.BY_NAME[opName]
         val cat = opInfo?.category ?: PermCategory.OTHER
 
-        return when (kind) {
+        val raw = when (kind) {
             AppKind.MAPS_TRAVEL -> when (cat) {
                 PermCategory.LOCATION -> AppOpRecommendation(
                     AppOpMode.FOREGROUND,
@@ -52,11 +53,15 @@ object AppOpRecommender {
             }
 
             AppKind.SOCIAL_IM -> when (cat) {
-                PermCategory.CAMERA, PermCategory.MICROPHONE, PermCategory.LOCATION, PermCategory.STORAGE ->
+                PermCategory.CAMERA, PermCategory.MICROPHONE, PermCategory.LOCATION ->
                     AppOpRecommendation(
                         AppOpMode.FOREGROUND,
-                        "社交聊天应用在扫码、语音、发图时仅前台需要"
+                        "社交聊天应用在扫码、语音、发位置时仅前台需要"
                     )
+                PermCategory.STORAGE -> AppOpRecommendation(
+                    AppOpMode.ALLOW,
+                    "社交聊天应用发送或保存图片视频时需要读取相册/存储"
+                )
                 PermCategory.CLIPBOARD -> AppOpRecommendation(
                     AppOpMode.FOREGROUND,
                     "仅前台粘贴内容时需要，可拦截后台静默读取"
@@ -69,9 +74,13 @@ object AppOpRecommender {
             }
 
             AppKind.CAMERA_MEDIA -> when (cat) {
-                PermCategory.CAMERA, PermCategory.MICROPHONE, PermCategory.STORAGE -> AppOpRecommendation(
+                PermCategory.CAMERA, PermCategory.MICROPHONE -> AppOpRecommendation(
                     AppOpMode.FOREGROUND,
-                    "拍摄与影像类应用在前台拍摄或读写相册时需要"
+                    "拍摄与影像类应用在前台拍摄或录音时需要"
+                )
+                PermCategory.STORAGE -> AppOpRecommendation(
+                    AppOpMode.ALLOW,
+                    "影像与相册类应用需要读写相册文件以保存作品"
                 )
                 PermCategory.LOCATION, PermCategory.CLIPBOARD, PermCategory.CONTACTS, PermCategory.SMS ->
                     AppOpRecommendation(
@@ -148,6 +157,16 @@ object AppOpRecommender {
 
             AppKind.GENERAL -> defaultForCategory(cat)
         }
+
+        if (raw.mode in availableModes) return raw
+        return when {
+            raw.mode == AppOpMode.FOREGROUND && AppOpMode.ALLOW in availableModes ->
+                raw.copy(mode = AppOpMode.ALLOW)
+            AppOpMode.IGNORE in availableModes ->
+                raw.copy(mode = AppOpMode.IGNORE)
+            else ->
+                raw.copy(mode = availableModes.firstOrNull() ?: AppOpMode.DEFAULT)
+        }
     }
 
     private fun defaultForCategory(cat: PermCategory): AppOpRecommendation = when (cat) {
@@ -161,8 +180,8 @@ object AppOpRecommender {
                 "高敏隐私数据，非必要建议静默拦截"
             )
         PermCategory.STORAGE -> AppOpRecommendation(
-            AppOpMode.FOREGROUND,
-            "建议仅前台允许读写存储与相册"
+            AppOpMode.DEFAULT,
+            "存储/相册权限按实际使用需要保持系统默认即可"
         )
         else -> AppOpRecommendation(
             AppOpMode.IGNORE,

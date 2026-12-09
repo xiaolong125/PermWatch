@@ -28,6 +28,19 @@ interface PermEventDao {
     @Query("SELECT COUNT(*) FROM perm_events")
     fun observeTotalCount(): Flow<Int>
 
+    @Query("DELETE FROM perm_events WHERE accessTime < :cutoffMs")
+    suspend fun deleteOlderThan(cutoffMs: Long): Int
+
+    @Query(
+        """
+        DELETE FROM perm_events
+        WHERE id NOT IN (
+            SELECT id FROM perm_events ORDER BY accessTime DESC LIMIT :maxRows
+        )
+        """
+    )
+    suspend fun trimToLatest(maxRows: Int): Int
+
     @Query("DELETE FROM perm_events")
     suspend fun clearAll()
 }

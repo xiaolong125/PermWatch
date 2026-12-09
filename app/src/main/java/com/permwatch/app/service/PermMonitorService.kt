@@ -36,6 +36,8 @@ data class MonitorStatus(
     val isShizukuBound: Boolean = false,
     val ignoreSystemApps: Boolean = true,
     val hideRejected: Boolean = true,
+    val notifyBackgroundOnly: Boolean = true,
+    val autoStartMonitor: Boolean = true,
     val lastPollTime: Long = 0L,
     val lastError: String? = null
 )
@@ -69,6 +71,7 @@ class PermMonitorService : Service() {
                 activeRemoteService = remoteService
                 isBound = true
                 _status.value = _status.value.copy(isShizukuBound = true, lastError = null)
+                PermMonitorTileService.requestTileUpdate(this@PermMonitorService)
                 updateForegroundStatus("已连接 Shizuku，正在实时监控敏感权限")
                 startPolling()
             }
@@ -91,7 +94,7 @@ class PermMonitorService : Service() {
     override fun onCreate() {
         super.onCreate()
         NotificationHelper.ensureChannels(this)
-        clearedAtMs = getPrefs(this).getLong(KEY_CLEARED_AT, 0L)
+        initPrefs(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -106,6 +109,7 @@ class PermMonitorService : Service() {
             NotificationHelper.buildForegroundNotification(this, "正在连接 Shizuku 监控服务…")
         )
         _status.value = _status.value.copy(isRunning = true, lastError = null)
+        PermMonitorTileService.requestTileUpdate(this)
 
         bindShizukuService()
         return START_STICKY
@@ -149,8 +153,18 @@ class PermMonitorService : Service() {
         pollJob = scope.launch {
             val dao = PermWatchDatabase.getInstance(applicationContext).permEventDao()
             var isInitialSync = true
+            var lastPruneTime = 0L
 
             while (isActive) {
+                val nowPrune = System.currentTimeMillis()
+                if (nowPrune - lastPruneTime >= PRUNE_INTERVAL_MS) {
+                    runCatching {
+                        dao.deleteOlderThan(nowPrune - RETENTION_MS)
+                        dao.trimToLatest(MAX_STORED_EVENTS)
+                    }
+                    lastPruneTime = nowPrune
+                }
+
                 val svc = remoteService
                 if (svc == null) {
                     delay(1500)
@@ -195,6 +209,7 @@ class PermMonitorService : Service() {
                                 val ev = entities[i]
                                 if (ev.isRejected) continue
                                 if (SensitiveOps.BY_NAME[ev.opName]?.highRisk != true) continue
+                                if (_status.value.notifyBackgroundOnly && ev.procState == "前台") continue
                                 if (ev.accessTime < monitorStartedAt - 10_000L) continue
 
                                 val throttleKey = "${ev.packageName}:${ev.opName}"
@@ -266,6 +281,7 @@ class PermMonitorService : Service() {
         remoteService = null
         activeRemoteService = null
         _status.value = _status.value.copy(isRunning = false, isShizukuBound = false)
+        PermMonitorTileService.requestTileUpdate(this)
         super.onDestroy()
     }
 
@@ -273,9 +289,19 @@ class PermMonitorService : Service() {
         const val ACTION_STOP = "com.permwatch.app.ACTION_STOP"
         private const val PREFS_NAME = "perm_watch_prefs"
         private const val KEY_CLEARED_AT = "cleared_at_ms"
+        private const val KEY_IGNORE_SYSTEM = "ignore_system_apps"
+        private const val KEY_HIDE_REJECTED = "hide_rejected"
+        private const val KEY_NOTIFY_BG_ONLY = "notify_bg_only"
+        private const val KEY_AUTO_START = "auto_start_monitor"
+        private const val RETENTION_MS = 14L * 24 * 60 * 60 * 1000
+        private const val PRUNE_INTERVAL_MS = 60L * 60 * 1000
+        private const val MAX_STORED_EVENTS = 5000
 
         @Volatile
         private var clearedAtMs: Long = 0L
+
+        @Volatile
+        private var prefsInitialized: Boolean = false
 
         @Volatile
         private var activeRemoteService: IAppOpsMonitorService? = null
@@ -288,18 +314,43 @@ class PermMonitorService : Service() {
         private fun getPrefs(context: Context) =
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+        fun initPrefs(context: Context) {
+            if (prefsInitialized) return
+            val prefs = getPrefs(context)
+            clearedAtMs = prefs.getLong(KEY_CLEARED_AT, 0L)
+            _status.value = _status.value.copy(
+                ignoreSystemApps = prefs.getBoolean(KEY_IGNORE_SYSTEM, true),
+                hideRejected = prefs.getBoolean(KEY_HIDE_REJECTED, true),
+                notifyBackgroundOnly = prefs.getBoolean(KEY_NOTIFY_BG_ONLY, true),
+                autoStartMonitor = prefs.getBoolean(KEY_AUTO_START, true)
+            )
+            prefsInitialized = true
+        }
+
         fun markClearedNow(context: Context) {
             val now = System.currentTimeMillis()
             clearedAtMs = now
             getPrefs(context).edit().putLong(KEY_CLEARED_AT, now).apply()
         }
 
-        fun setIgnoreSystemApps(ignore: Boolean) {
+        fun setIgnoreSystemApps(context: Context, ignore: Boolean) {
             _status.value = _status.value.copy(ignoreSystemApps = ignore)
+            getPrefs(context).edit().putBoolean(KEY_IGNORE_SYSTEM, ignore).apply()
         }
 
-        fun setHideRejected(hide: Boolean) {
+        fun setHideRejected(context: Context, hide: Boolean) {
             _status.value = _status.value.copy(hideRejected = hide)
+            getPrefs(context).edit().putBoolean(KEY_HIDE_REJECTED, hide).apply()
+        }
+
+        fun setNotifyBackgroundOnly(context: Context, bgOnly: Boolean) {
+            _status.value = _status.value.copy(notifyBackgroundOnly = bgOnly)
+            getPrefs(context).edit().putBoolean(KEY_NOTIFY_BG_ONLY, bgOnly).apply()
+        }
+
+        fun setAutoStartMonitor(context: Context, enabled: Boolean) {
+            _status.value = _status.value.copy(autoStartMonitor = enabled)
+            getPrefs(context).edit().putBoolean(KEY_AUTO_START, enabled).apply()
         }
 
         fun start(context: Context) {

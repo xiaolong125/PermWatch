@@ -21,10 +21,37 @@ data class NetworkAppInfo(
     val appName: String,
     val uid: Int,
     val isSystemApp: Boolean,
-    val isNetworkBlocked: Boolean
+    val isNetworkBlocked: Boolean,
+    val isSavedBlocked: Boolean = false
+)
+
+data class NetworkAppsSnapshot(
+    val apps: List<NetworkAppInfo>,
+    val pendingRestorePackages: List<String>,
+    val errorMsg: String?
 )
 
 object NetworkPermissionManager {
+
+    private const val PREFS_NAME = "perm_watch_net_rules"
+    private const val KEY_BLOCKED_PACKAGES = "blocked_packages"
+
+    private fun getPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getSavedBlockedPackages(context: Context): Set<String> {
+        return getPrefs(context).getStringSet(KEY_BLOCKED_PACKAGES, emptySet())?.toSet() ?: emptySet()
+    }
+
+    private fun updateSavedBlockedPackage(context: Context, packageName: String, blocked: Boolean) {
+        val current = getSavedBlockedPackages(context).toMutableSet()
+        if (blocked) current.add(packageName) else current.remove(packageName)
+        getPrefs(context).edit().putStringSet(KEY_BLOCKED_PACKAGES, current).apply()
+    }
+
+    fun clearSavedBlockedPackages(context: Context) {
+        getPrefs(context).edit().remove(KEY_BLOCKED_PACKAGES).apply()
+    }
 
     private val onDemandServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -39,7 +66,7 @@ object NetworkPermissionManager {
     suspend fun loadInternetApps(
         context: Context,
         shizukuAvailable: Boolean
-    ): Pair<List<NetworkAppInfo>, String?> = withContext(Dispatchers.IO) {
+    ): NetworkAppsSnapshot = withContext(Dispatchers.IO) {
         val blockedUidsResult = if (shizukuAvailable) {
             fetchBlockedUids()
         } else {
@@ -48,6 +75,7 @@ object NetworkPermissionManager {
 
         val blockedUids = blockedUidsResult.getOrDefault(emptySet())
         val errorMsg = blockedUidsResult.exceptionOrNull()?.message
+        val savedBlocked = getSavedBlockedPackages(context)
 
         val pm = context.packageManager
         val selfPkg = context.packageName
@@ -56,6 +84,7 @@ object NetworkPermissionManager {
         }.getOrDefault(emptyList())
 
         val result = ArrayList<NetworkAppInfo>(packages.size)
+        val pendingRestore = ArrayList<String>()
         for (pkgInfo in packages) {
             val pkg = pkgInfo.packageName ?: continue
             if (pkg == selfPkg) continue
@@ -67,6 +96,12 @@ object NetworkPermissionManager {
             val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val isUpdatedSys = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             val isCoreSystem = isSys && !isUpdatedSys
+            val isCurrentlyBlocked = appInfo.uid in blockedUids
+            val isSaved = pkg in savedBlocked
+
+            if (shizukuAvailable && errorMsg == null && isSaved && !isCurrentlyBlocked) {
+                pendingRestore.add(pkg)
+            }
 
             result.add(
                 NetworkAppInfo(
@@ -74,31 +109,56 @@ object NetworkPermissionManager {
                     appName = label,
                     uid = appInfo.uid,
                     isSystemApp = isCoreSystem,
-                    isNetworkBlocked = appInfo.uid in blockedUids
+                    isNetworkBlocked = isCurrentlyBlocked,
+                    isSavedBlocked = isSaved
                 )
             )
         }
 
         result.sortWith(
             compareByDescending<NetworkAppInfo> { it.isNetworkBlocked }
+                .thenByDescending { it.isSavedBlocked }
                 .thenBy { it.isSystemApp }
                 .thenBy { it.appName.lowercase() }
         )
 
-        result to errorMsg
+        NetworkAppsSnapshot(
+            apps = result,
+            pendingRestorePackages = pendingRestore,
+            errorMsg = errorMsg
+        )
     }
 
-    suspend fun setAppNetworking(packageName: String, enabled: Boolean): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            withShizukuService { svc ->
-                val resp = svc.setPackageNetworkingEnabled(packageName, enabled)
-                if (resp == "OK") {
-                    Result.success(Unit)
-                } else {
-                    Result.failure(IllegalStateException(resp.removePrefix("ERROR:")))
-                }
+    suspend fun setAppNetworking(
+        context: Context,
+        packageName: String,
+        enabled: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        withShizukuService { svc ->
+            val resp = svc.setPackageNetworkingEnabled(packageName, enabled)
+            if (resp == "OK") {
+                updateSavedBlockedPackage(context, packageName, blocked = !enabled)
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalStateException(resp.removePrefix("ERROR:")))
             }
         }
+    }
+
+    suspend fun restoreBlockedPackages(
+        packages: List<String>
+    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+        if (packages.isEmpty()) return@withContext Result.success(0 to 0)
+        withShizukuService { svc ->
+            var ok = 0
+            var fail = 0
+            for (pkg in packages) {
+                val resp = svc.setPackageNetworkingEnabled(pkg, false)
+                if (resp == "OK") ok++ else fail++
+            }
+            Result.success(ok to fail)
+        }
+    }
 
     private suspend fun fetchBlockedUids(): Result<Set<Int>> {
         return withShizukuService { svc ->
