@@ -181,11 +181,21 @@ class AppOpsUserService : IAppOpsMonitorService.Stub {
             return "ERROR:Invalid mode"
         }
         return try {
-            val uidRes = runCmd(arrayOf("cmd", "appops", "set", "--uid", packageName, opName, mode))
-            val pkgRes = runCmd(arrayOf("cmd", "appops", "set", packageName, opName, mode))
-            if (pkgRes.first != 0 && uidRes.first != 0) {
-                val msg = pkgRes.second.ifBlank { uidRes.second }.ifBlank { "exit=${pkgRes.first}" }
-                return "ERROR:$msg"
+            val userIds = getRunningUserIds()
+            var anySuccess = false
+            var lastErr = ""
+            for (userId in userIds) {
+                val u = userId.toString()
+                val uidRes = runCmd(arrayOf("cmd", "appops", "set", "--user", u, "--uid", packageName, opName, mode))
+                val pkgRes = runCmd(arrayOf("cmd", "appops", "set", "--user", u, packageName, opName, mode))
+                if (uidRes.first == 0 || pkgRes.first == 0) {
+                    anySuccess = true
+                } else {
+                    lastErr = pkgRes.second.ifBlank { uidRes.second }.ifBlank { "exit=${pkgRes.first}" }
+                }
+            }
+            if (!anySuccess) {
+                return "ERROR:$lastErr"
             }
             val actualMode = readEffectiveAppOps(packageName, opName)[opName] ?: "default"
             if (mode == "default" || actualMode == mode) {
@@ -196,6 +206,19 @@ class AppOpsUserService : IAppOpsMonitorService.Stub {
         } catch (e: Exception) {
             "ERROR:${e.message}"
         }
+    }
+
+    private fun getRunningUserIds(): List<Int> {
+        val ids = ArrayList<Int>(2)
+        val res = runCatching { runCmd(arrayOf("pm", "list", "users")) }.getOrNull()
+        if (res != null && res.first == 0) {
+            val regex = Regex("""UserInfo\{(\d+):""")
+            for (m in regex.findAll(res.second)) {
+                m.groupValues[1].toIntOrNull()?.let { ids.add(it) }
+            }
+        }
+        if (ids.isEmpty()) ids.add(0)
+        return ids.distinct()
     }
 
     private fun readEffectiveAppOps(packageName: String, singleOp: String?): Map<String, String> {
