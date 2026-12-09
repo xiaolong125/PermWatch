@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.permwatch.app.data.PermWatchDatabase
 import com.permwatch.app.service.PermMonitorService
 import com.permwatch.app.ui.PermWatchScreen
+import com.permwatch.app.ui.theme.SlackWaterTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -68,12 +69,7 @@ class MainActivity : ComponentActivity() {
         val dao = PermWatchDatabase.getInstance(applicationContext).permEventDao()
 
         setContent {
-            MaterialTheme(
-                colorScheme = lightColorScheme(
-                    primary = androidx.compose.ui.graphics.Color(0xFF1E3A8A),
-                    secondary = androidx.compose.ui.graphics.Color(0xFF0D9488)
-                )
-            ) {
+            SlackWaterTheme {
                 val monitorStatus by PermMonitorService.status.collectAsState()
                 val events by dao.observeRecentEvents(2000).collectAsState(initial = emptyList())
                 val summaries by dao.observeAppSummaries().collectAsState(initial = emptyList())

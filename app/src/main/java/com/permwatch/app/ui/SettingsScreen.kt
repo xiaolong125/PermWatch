@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,7 +24,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -37,12 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.permwatch.app.BuildConfig
 import com.permwatch.app.service.MonitorStatus
-
-private val SettingsSurfaceBg = Color(0xFFF4F6FA)
-private val SettingsCardBorder = Color(0xFFE6EAF2)
-private val SettingsTextPrimary = Color(0xFF0F172A)
-private val SettingsTextSecondary = Color(0xFF64748B)
-private val SettingsTextMuted = Color(0xFF94A3B8)
+import com.permwatch.app.ui.theme.SlackWaterColors
+import com.permwatch.app.ui.theme.SlackWaterRadii
+import com.permwatch.app.ui.theme.SlackWaterSpacing
+import com.permwatch.app.ui.theme.SlackWaterType
 
 @Composable
 fun SettingsScreen(
@@ -50,169 +48,171 @@ fun SettingsScreen(
     shizukuReady: Boolean,
     shizukuGranted: Boolean,
     totalSavedEvents: Int,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     onToggleIgnoreSystem: (Boolean) -> Unit,
     onToggleHideRejected: (Boolean) -> Unit,
     onToggleNotifyBgOnly: (Boolean) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
     onRequestClearAll: () -> Unit
 ) {
-    Scaffold(containerColor = SettingsSurfaceBg) { innerPadding ->
-        Column(
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SlackWaterColors.Canvas)
+            .statusBarsPadding()
+    ) {
+        // 48dp Slack Water Top Bar
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(bottom = innerPadding.calculateBottomPadding())
+                .fillMaxWidth()
+                .height(SlackWaterSpacing.TopBar)
+                .padding(horizontal = 4.dp)
         ) {
-            // Top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBack) {
+            if (onBack != null) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.align(Alignment.CenterStart)
+                ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "返回",
-                        tint = SettingsTextPrimary
+                        tint = SlackWaterColors.Blue
                     )
                 }
-                Spacer(Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "设置",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = SettingsTextPrimary
+            }
+            Text(
+                text = "设置",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SlackWaterColors.Ink,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        HorizontalDivider(thickness = SlackWaterSpacing.HairlineWidth, color = SlackWaterColors.Hairline)
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(
+                horizontal = SlackWaterSpacing.Margin,
+                vertical = 14.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(SlackWaterSpacing.CardGap)
+        ) {
+            item(key = "section_filter") {
+                SettingsSection(title = "监控与过滤") {
+                    SettingsSwitchItem(
+                        title = "过滤系统应用",
+                        subtitle = "隐藏系统预装及组件应用调用，聚焦第三方应用",
+                        checked = monitorStatus.ignoreSystemApps,
+                        onCheckedChange = onToggleIgnoreSystem
                     )
-                    Text(
-                        text = "监控过滤、通知与自启动偏好",
-                        fontSize = 11.sp,
-                        color = SettingsTextSecondary
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 16.dp),
+                        thickness = SlackWaterSpacing.HairlineWidth,
+                        color = SlackWaterColors.Hairline
+                    )
+                    SettingsSwitchItem(
+                        title = "隐藏已被系统拒绝的试探记录",
+                        subtitle = "仅展示实际放行的敏感权限调用",
+                        checked = monitorStatus.hideRejected,
+                        onCheckedChange = onToggleHideRejected
                     )
                 }
             }
 
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                item(key = "section_filter") {
-                    SettingsSection(title = "监控与过滤") {
-                        SettingsSwitchItem(
-                            title = "过滤系统核心应用",
-                            subtitle = "跳过未更新的系统核心组件调用，聚焦第三方与常见应用",
-                            checked = monitorStatus.ignoreSystemApps,
-                            onCheckedChange = onToggleIgnoreSystem
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            color = SettingsCardBorder
-                        )
-                        SettingsSwitchItem(
-                            title = "隐藏已被系统拒绝的试探记录",
-                            subtitle = "仅展示实际放行的敏感权限调用，减少无效干扰",
-                            checked = monitorStatus.hideRejected,
-                            onCheckedChange = onToggleHideRejected
-                        )
-                    }
+            item(key = "section_notify_boot") {
+                SettingsSection(title = "通知与启动") {
+                    SettingsSwitchItem(
+                        title = "仅后台调用时弹窗提醒",
+                        subtitle = "前台正常使用相机、定位等仅记录，不弹窗打扰",
+                        checked = monitorStatus.notifyBackgroundOnly,
+                        onCheckedChange = onToggleNotifyBgOnly
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 16.dp),
+                        thickness = SlackWaterSpacing.HairlineWidth,
+                        color = SlackWaterColors.Hairline
+                    )
+                    SettingsSwitchItem(
+                        title = "开机及打开应用时自动启动监控",
+                        subtitle = "Shizuku 就绪后自动开始守护（建议同步开启系统自启动）",
+                        checked = monitorStatus.autoStartMonitor,
+                        onCheckedChange = onToggleAutoStart
+                    )
                 }
+            }
 
-                item(key = "section_notify_boot") {
-                    SettingsSection(title = "通知与自动启动") {
-                        SettingsSwitchItem(
-                            title = "仅后台调用时弹窗提醒",
-                            subtitle = "前台正常使用相机、定位等仅记录到时间线，不弹窗打扰",
-                            checked = monitorStatus.notifyBackgroundOnly,
-                            onCheckedChange = onToggleNotifyBgOnly
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            color = SettingsCardBorder
-                        )
-                        SettingsSwitchItem(
-                            title = "开机及打开应用时自动启动监控",
-                            subtitle = "Shizuku 就绪后自动开启实时守护（建议同步开启系统自启动权限）",
-                            checked = monitorStatus.autoStartMonitor,
-                            onCheckedChange = onToggleAutoStart
-                        )
-                    }
-                }
-
-                item(key = "section_data") {
-                    SettingsSection(title = "数据与关于") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = totalSavedEvents > 0, onClick = onRequestClearAll)
-                                .padding(horizontal = 14.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "清空监控记录",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (totalSavedEvents > 0) Color(0xFFDC2626) else SettingsTextMuted
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = if (totalSavedEvents > 0) {
-                                        "当前已保存 $totalSavedEvents 条记录（系统每小时自动清理 14 天前日志）"
-                                    } else {
-                                        "当前暂无监控记录"
-                                    },
-                                    fontSize = 11.sp,
-                                    color = SettingsTextSecondary
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = if (totalSavedEvents > 0) Color(0xFFDC2626) else SettingsTextMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            color = SettingsCardBorder
-                        )
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = "PermWatch v${BuildConfig.VERSION_NAME}",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = SettingsTextPrimary
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = when {
-                                        shizukuReady && shizukuGranted -> "Shizuku 已连接并授权"
-                                        shizukuReady -> "Shizuku 已运行，尚未授权"
-                                        else -> "Shizuku 未运行"
-                                    },
-                                    fontSize = 11.sp,
-                                    color = SettingsTextSecondary
-                                )
-                            }
+            item(key = "section_data") {
+                SettingsSection(title = "数据与关于") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = totalSavedEvents > 0, onClick = onRequestClearAll)
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Build ${BuildConfig.VERSION_CODE}",
-                                fontSize = 11.sp,
-                                color = SettingsTextMuted
+                                text = "清空监控记录",
+                                style = SlackWaterType.Row,
+                                fontWeight = FontWeight.Medium,
+                                color = if (totalSavedEvents > 0) SlackWaterColors.NowRed else SlackWaterColors.Tertiary
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (totalSavedEvents > 0) {
+                                    "当前已保存 $totalSavedEvents 条（每小时自动清理 14 天前日志）"
+                                } else {
+                                    "当前暂无监控记录"
+                                },
+                                style = SlackWaterType.Meta
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = if (totalSavedEvents > 0) SlackWaterColors.NowRed else SlackWaterColors.Tertiary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 16.dp),
+                        thickness = SlackWaterSpacing.HairlineWidth,
+                        color = SlackWaterColors.Hairline
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "PermWatch v${BuildConfig.VERSION_NAME}",
+                                style = SlackWaterType.Row,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = when {
+                                    shizukuReady && shizukuGranted -> "Shizuku 已连接并授权"
+                                    shizukuReady -> "Shizuku 已运行，尚未授权"
+                                    else -> "Shizuku 未运行"
+                                },
+                                style = SlackWaterType.Meta
+                            )
+                        }
+                        Text(
+                            text = "Build ${BuildConfig.VERSION_CODE}",
+                            style = SlackWaterType.Meta.copy(
+                                color = SlackWaterColors.Tertiary,
+                                fontFeatureSettings = "tnum"
+                            )
+                        )
                     }
                 }
             }
@@ -228,18 +228,18 @@ private fun SettingsSection(
     Column {
         Text(
             text = title,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = SettingsTextSecondary,
+            style = SlackWaterType.Meta,
+            fontWeight = FontWeight.Medium,
+            color = SlackWaterColors.Secondary,
             modifier = Modifier.padding(start = 6.dp, bottom = 6.dp)
         )
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = Color.White,
-            border = BorderStroke(1.dp, SettingsCardBorder),
+            shape = RoundedCornerShape(SlackWaterRadii.Card),
+            color = SlackWaterColors.Surface,
+            border = BorderStroke(SlackWaterSpacing.HairlineWidth, SlackWaterColors.CardEdge),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.background(Color.White)) {
+            Column(modifier = Modifier.background(SlackWaterColors.Surface)) {
                 content()
             }
         }
@@ -257,23 +257,17 @@ private fun SettingsSwitchItem(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = SettingsTextPrimary
+                style = SlackWaterType.Row,
+                fontWeight = FontWeight.Medium
             )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = subtitle,
-                fontSize = 11.sp,
-                color = SettingsTextSecondary,
-                lineHeight = 15.sp
-            )
+            Spacer(Modifier.height(2.dp))
+            Text(text = subtitle, style = SlackWaterType.Meta)
         }
         Spacer(Modifier.width(12.dp))
         Switch(
@@ -281,9 +275,9 @@ private fun SettingsSwitchItem(
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = Color(0xFF0D9488),
+                checkedTrackColor = SlackWaterColors.Blue,
                 uncheckedThumbColor = Color.White,
-                uncheckedTrackColor = Color(0xFFCBD5E1),
+                uncheckedTrackColor = SlackWaterColors.Hairline,
                 uncheckedBorderColor = Color.Transparent
             )
         )

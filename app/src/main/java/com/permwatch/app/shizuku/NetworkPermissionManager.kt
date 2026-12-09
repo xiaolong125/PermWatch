@@ -93,9 +93,7 @@ object NetworkPermissionManager {
 
             val appInfo = pkgInfo.applicationInfo ?: continue
             val label = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg)
-            val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            val isUpdatedSys = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-            val isCoreSystem = isSys && !isUpdatedSys
+            val isSys = (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
             val isCurrentlyBlocked = appInfo.uid in blockedUids
             val isSaved = pkg in savedBlocked
 
@@ -108,7 +106,7 @@ object NetworkPermissionManager {
                     packageName = pkg,
                     appName = label,
                     uid = appInfo.uid,
-                    isSystemApp = isCoreSystem,
+                    isSystemApp = isSys,
                     isNetworkBlocked = isCurrentlyBlocked,
                     isSavedBlocked = isSaved
                 )

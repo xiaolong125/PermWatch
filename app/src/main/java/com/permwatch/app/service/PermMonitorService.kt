@@ -256,9 +256,7 @@ class PermMonitorService : Service() {
             if (pkg == "android" || pkg == "com.android.systemui") return@getOrPut true
             runCatching {
                 val ai = packageManager.getApplicationInfo(pkg, 0)
-                val isSys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                val isUpdatedSys = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-                isSys && !isUpdatedSys
+                (ai.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
             }.getOrDefault(false)
         }
     }
