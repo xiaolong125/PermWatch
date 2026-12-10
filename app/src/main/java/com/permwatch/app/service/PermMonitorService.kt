@@ -46,8 +46,12 @@ class PermMonitorService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
+    @Volatile
     private var remoteService: IAppOpsMonitorService? = null
+    @Volatile
     private var isBound = false
+    @Volatile
+    private var lastBindAttemptMs = 0L
     private var monitorStartedAt = 0L
 
     private val appNameCache = ConcurrentHashMap<String, String>()
@@ -73,7 +77,9 @@ class PermMonitorService : Service() {
                 _status.value = _status.value.copy(isShizukuBound = true, lastError = null)
                 PermMonitorTileService.requestTileUpdate(this@PermMonitorService)
                 updateForegroundStatus("已连接 Shizuku，正在实时监控敏感权限")
-                startPolling()
+                if (pollJob?.isActive != true) {
+                    startPolling()
+                }
             }
         }
 
@@ -81,11 +87,13 @@ class PermMonitorService : Service() {
             remoteService = null
             activeRemoteService = null
             isBound = false
+            lastBindAttemptMs = 0L
             _status.value = _status.value.copy(
                 isShizukuBound = false,
-                lastError = "Shizuku 服务已断开"
+                lastError = "Shizuku 服务已断开，正在自动重连…"
             )
-            updateForegroundStatus("Shizuku 服务已断开，等待重连…")
+            PermMonitorTileService.requestTileUpdate(this@PermMonitorService)
+            updateForegroundStatus("Shizuku 服务已断开，正在自动重连…")
         }
     }
 
@@ -111,27 +119,35 @@ class PermMonitorService : Service() {
         _status.value = _status.value.copy(isRunning = true, lastError = null)
         PermMonitorTileService.requestTileUpdate(this)
 
-        bindShizukuService()
+        lastBindAttemptMs = System.currentTimeMillis()
+        bindShizukuService(stopOnMissing = true)
+        if (pollJob?.isActive != true) {
+            startPolling()
+        }
         return START_STICKY
     }
 
-    private fun bindShizukuService() {
-        if (!Shizuku.pingBinder()) {
+    private fun bindShizukuService(stopOnMissing: Boolean = false) {
+        if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) {
             _status.value = _status.value.copy(
-                isRunning = false,
                 isShizukuBound = false,
                 lastError = "Shizuku 未运行，请先启动 Shizuku"
             )
-            stopSelf()
+            if (stopOnMissing) {
+                _status.value = _status.value.copy(isRunning = false)
+                stopSelf()
+            }
             return
         }
-        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+        if (runCatching { Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED }.getOrDefault(true)) {
             _status.value = _status.value.copy(
-                isRunning = false,
                 isShizukuBound = false,
                 lastError = "未获得 Shizuku 授权"
             )
-            stopSelf()
+            if (stopOnMissing) {
+                _status.value = _status.value.copy(isRunning = false)
+                stopSelf()
+            }
             return
         }
         if (!isBound) {
@@ -139,11 +155,9 @@ class PermMonitorService : Service() {
                 Shizuku.bindUserService(userServiceArgs, connection)
             }.onFailure { e ->
                 _status.value = _status.value.copy(
-                    isRunning = false,
                     isShizukuBound = false,
                     lastError = "绑定 Shizuku 失败: ${e.message}"
                 )
-                stopSelf()
             }
         }
     }
@@ -166,13 +180,31 @@ class PermMonitorService : Service() {
                 }
 
                 val svc = remoteService
-                if (svc == null) {
+                val binderAlive = svc != null && runCatching { svc.asBinder().pingBinder() }.getOrDefault(false)
+                if (!binderAlive) {
+                    remoteService = null
+                    activeRemoteService = null
+                    isBound = false
+                    if (_status.value.isShizukuBound) {
+                        _status.value = _status.value.copy(isShizukuBound = false)
+                        PermMonitorTileService.requestTileUpdate(this@PermMonitorService)
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastBindAttemptMs >= REBIND_INTERVAL_MS) {
+                        lastBindAttemptMs = now
+                        _status.value = _status.value.copy(
+                            lastError = "正在重试连接 Shizuku（若持续超时，请打开一次 Shizuku 或关闭其后台限制）"
+                        )
+                        runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
+                        bindShizukuService(stopOnMissing = false)
+                    }
                     delay(1500)
                     continue
                 }
+                val activeSvc = svc ?: continue
 
                 try {
-                    val dump = svc.dumpWatchedAppOps()
+                    val dump = activeSvc.dumpWatchedAppOps()
                     val parsed = AppOpsParser.parse(dump)
                     val ignoreSystem = _status.value.ignoreSystemApps
 
@@ -293,6 +325,7 @@ class PermMonitorService : Service() {
         private const val KEY_AUTO_START = "auto_start_monitor"
         private const val RETENTION_MS = 14L * 24 * 60 * 60 * 1000
         private const val PRUNE_INTERVAL_MS = 60L * 60 * 1000
+        private const val REBIND_INTERVAL_MS = 15_000L
         private const val MAX_STORED_EVENTS = 5000
 
         @Volatile
